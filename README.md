@@ -1,7 +1,7 @@
 # eda-user-guides
 
 EDA tool documentation (Synopsys ICC2 / Fusion Compiler / PrimeTime / StarRC, ...) converted to Markdown so Devin can grep it.
-Used by the `icc2-pnr-flow` Devin skill.
+Used by the `fc_skill` Devin skill.
 
 ## Layout
 - `index.md`: list of all converted documents.
