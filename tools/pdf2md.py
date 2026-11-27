@@ -48,8 +48,8 @@ def convert(pdf, tool, name, level):
     for old in out_dir.glob("*.md"):
         old.unlink()
     title = doc.metadata.get("title") or pathlib.Path(pdf).stem
-    idx = [f"# {tool} / {name}\n", f"Source: `{pathlib.Path(pdf).name}` ({doc.page_count} pages). Title: {title}\n",
-           "| File | Pages | Sections |", "|---|---|---|"]
+    subject = doc.metadata.get("subject") or ""
+    idx = [f"# {tool} / {name}\n", f"Source: `{pathlib.Path(pdf).name}` ({doc.page_count} pages). {title}. {subject}\n"]
     for n, (ctitle, start, end) in enumerate(chapters(toc, doc.page_count, level)):
         fname = f"{n:02d}_{slug(ctitle)}.md"
         body = [f"# {ctitle}\n"]
@@ -57,8 +57,10 @@ def convert(pdf, tool, name, level):
             body.append(f"\n<!-- page {p + 1} -->\n")
             body.append(page_text(doc, p))
         (out_dir / fname).write_text("\n".join(body) + "\n", encoding="utf-8")
-        subs = [t for lvl, t, p in toc if lvl in (level + 1, level + 2) and start <= p <= end]
-        idx.append(f"| [{fname}]({fname}) | {start}-{end} | {ctitle}: " + "; ".join(s.replace("|", "/") for s in subs[:40]) + " |")
+        idx.append(f"\n## [{fname}]({fname}) — {ctitle} (p.{start}-{end})")
+        for lvl, t, p in toc:
+            if level < lvl <= level + 2 and start <= p <= end:
+                idx.append(f"{'  ' * (lvl - level - 1)}- {t} (p.{p})")
     (out_dir / "index.md").write_text("\n".join(idx) + "\n", encoding="utf-8")
     print(f"wrote {out_dir}")
 

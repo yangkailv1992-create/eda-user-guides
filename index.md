@@ -4,3 +4,4 @@ Search tip: `grep -rn -i '<command or option>' docs/<tool>/`; each chapter file 
 
 | Tool | Document | Index |
 |---|---|---|
+| fc | user_guide | [docs/fc/user_guide/index.md](docs/fc/user_guide/index.md) |
