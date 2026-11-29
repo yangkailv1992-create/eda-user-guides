@@ -8,6 +8,7 @@ Used by the `fc_skill` Devin skill.
 - `docs/<tool>/<doc>/index.md`: chapter table (file, page range, section titles).
 - `docs/<tool>/<doc>/NN_<chapter>.md`: chapter text, with `<!-- page N -->` markers.
 - Original PDFs are not committed (`.gitignore`).
+- `flows/`: user flow scripts, indexed in `flows/index.md` (see `flows/README.md`).
 
 ## Add a document
 ```bash

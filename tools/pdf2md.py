@@ -68,6 +68,7 @@ def convert(pdf, tool, name, level):
 def refresh_root_index():
     lines = ["# EDA User Guides Index\n",
              "Search tip: `grep -rn -i '<command or option>' docs/<tool>/`; each chapter file marks pages with `<!-- page N -->`.\n",
+             "Flow scripts: [flows/index.md](flows/index.md)\n",
              "| Tool | Document | Index |", "|---|---|---|"]
     for idx in sorted(DOCS.glob("*/*/index.md")):
         tool, name = idx.parent.parent.name, idx.parent.name

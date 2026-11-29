@@ -2,6 +2,8 @@
 
 Search tip: `grep -rn -i '<command or option>' docs/<tool>/`; each chapter file marks pages with `<!-- page N -->`.
 
+Flow scripts: [flows/index.md](flows/index.md)
+
 | Tool | Document | Index |
 |---|---|---|
 | fc | user_guide | [docs/fc/user_guide/index.md](docs/fc/user_guide/index.md) |
