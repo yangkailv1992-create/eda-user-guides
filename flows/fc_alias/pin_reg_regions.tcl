@@ -10,7 +10,11 @@
 # man all_fanout / man move_bound / man create_bounds
 #
 # Tunables:
-set PINREG_DIST   100.0   ;# um: depth of the region measured from the edge inward
+# region depth = PINREG_RATIO * perpendicular core dimension
+# (vertical edges: ratio of core width; horizontal edges: ratio of core height)
+# length along the edge always follows the pin segment's own length.
+set PINREG_RATIO  0.2     ;# ~20% depth
+set PINREG_DIST   {}      ;# optional absolute depth in um; overrides RATIO when set
 set PINREG_PREFIX pinreg  ;# region name prefix
 
 # ---------- helpers ----------
@@ -77,7 +81,7 @@ proc regs_connected_to_port {port} {
 
 # ---------- step 2: per-segment region creation ----------
 proc build_pin_regions {} {
-    global _segs _seg2pins PINREG_DIST PINREG_PREFIX
+    global _segs _seg2pins PINREG_DIST PINREG_RATIO PINREG_PREFIX
     if {![info exists _segs]} { build_pin_edge_map }
 
     set core [get_attribute [current_block] core_bbox]
@@ -104,8 +108,17 @@ proc build_pin_regions {} {
             continue
         }
 
-        # region bbox: hug the segment, DIST deep, clamped into core
-        set bbox [_region_bbox_for_segment $x1 $y1 $x2 $y2 $orient $label $core $PINREG_DIST]
+        # region bbox: hug the segment, ratio/absolute depth, clamped into core
+        foreach {cllx clly} [lindex $core 0] break
+        foreach {curx cury} [lindex $core 1] break
+        if {$PINREG_DIST ne ""} {
+            set dist $PINREG_DIST
+        } elseif {$orient eq "vertical"} {
+            set dist [expr {($curx-$cllx) * $PINREG_RATIO}]
+        } else {
+            set dist [expr {($cury-$clly) * $PINREG_RATIO}]
+        }
+        set bbox [_region_bbox_for_segment $x1 $y1 $x2 $y2 $orient $label $core $dist]
         if {$bbox eq ""} {
             puts "seg$idx: region empty after core clamping, skip"
             continue
