@@ -97,7 +97,10 @@ proc build_pin_edge_map {} {
     set _segs [get_die_segments]
     array unset _pin2seg  ; array unset _seg2pins
     array set _seg2pins {}
-    foreach_in_collection p [all_inputs; all_outputs] {
+    # NOTE: [all_inputs; all_outputs] is NOT a union in Tcl - it returns only
+    # the last command's result. Use get_ports * to cover inputs, outputs,
+    # inout and PG pins (filter afterwards if needed).
+    foreach_in_collection p [get_ports *] {
         set nm [get_object_name $p]
         set si [pin_segment $p $_segs]
         set _pin2seg($nm) $si
