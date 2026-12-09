@@ -53,8 +53,10 @@ proc get_die_segments {} {
         lappend xs [lindex $pts [expr {2*$i}]]
         lappend ys [lindex $pts [expr {2*$i+1}]]
     }
-    set xmin [expr {min([join $xs ,])}] ; set xmax [expr {max([join $xs ,])}]
-    set ymin [expr {min([join $ys ,])}] ; set ymax [expr {max([join $ys ,])}]
+    set xmin [lindex $xs 0] ; set xmax [lindex $xs 0]
+    set ymin [lindex $ys 0] ; set ymax [lindex $ys 0]
+    foreach v $xs { if {$v < $xmin} {set xmin $v} ; if {$v > $xmax} {set xmax $v} }
+    foreach v $ys { if {$v < $ymin} {set ymin $v} ; if {$v > $ymax} {set ymax $v} }
     set segs {}
     for {set i 0} {$i < $n} {incr i} {
         set j [expr {($i+1)%$n}]
