@@ -10,11 +10,13 @@
 # man all_fanout / man move_bound / man create_bounds
 #
 # Tunables:
-# region depth = PINREG_RATIO * perpendicular core dimension
-# (vertical edges: ratio of core width; horizontal edges: ratio of core height)
-# length along the edge always follows the pin segment's own length.
-set PINREG_RATIO  0.2     ;# ~20% depth
-set PINREG_DIST   {}      ;# optional absolute depth in um; overrides RATIO when set
+# Region geometry: the band is offset PINREG_INSET um into the core from the
+# edge, extends PINREG_DEPTH um further inward; its length always follows the
+# pin segment's own length/width. Cells are constrained at PINREG_DENSITY
+# utilization inside the region.
+set PINREG_INSET   100.0  ;# um: gap between edge and region start
+set PINREG_DEPTH   100.0  ;# um: region thickness beyond the inset
+set PINREG_DENSITY 0.2    ;# 20% utilization target for the bound
 set PINREG_PREFIX pinreg  ;# region name prefix
 
 # ---------- helpers ----------
@@ -24,26 +26,26 @@ proc _in_core {x y core} {
     return [expr {$x >= $llx && $x <= $urx && $y >= $lly && $y <= $ury}]
 }
 
-# clamp segment into core and inset by DIST toward the die interior
+# region band: starts INSET um inside the core from the edge, extends DEPTH um
+# further inward; length along the edge follows the segment. clamped to core.
 # returns bbox {{llx lly} {urx ury}} for the region, or {} if empty
-proc _region_bbox_for_segment {x1 y1 x2 y2 orient label core dist} {
+proc _region_bbox_for_segment {x1 y1 x2 y2 orient label core inset depth} {
     foreach {cllx clly} [lindex $core 0] break
     foreach {curx cury} [lindex $core 1] break
     if {$orient eq "vertical"} {
-        # x fixed, y from min(y1,y2) to max(y1,y2); depth inward in x
         set xa $x1
         if {$label eq "left"} {
-            set xlo $xa ; set xhi [expr {$xa + $dist}]
+            set xlo [expr {$xa + $inset}] ; set xhi [expr {$xa + $inset + $depth}]
         } else {
-            set xlo [expr {$xa - $dist}] ; set xhi $xa
+            set xhi [expr {$xa - $inset}] ; set xlo [expr {$xa - $inset - $depth}]
         }
         set ylo [expr {min($y1,$y2)}] ; set yhi [expr {max($y1,$y2)}]
     } else {
         set ya $y1
         if {$label eq "bottom"} {
-            set ylo $ya ; set yhi [expr {$ya + $dist}]
+            set ylo [expr {$ya + $inset}] ; set yhi [expr {$ya + $inset + $depth}]
         } else {
-            set ylo [expr {$ya - $dist}] ; set yhi $ya
+            set yhi [expr {$ya - $inset}] ; set ylo [expr {$ya - $inset - $depth}]
         }
         set xlo [expr {min($x1,$x2)}] ; set xhi [expr {max($x1,$x2)}]
     }
@@ -81,7 +83,7 @@ proc regs_connected_to_port {port} {
 
 # ---------- step 2: per-segment region creation ----------
 proc build_pin_regions {} {
-    global _segs _seg2pins PINREG_DIST PINREG_RATIO PINREG_PREFIX
+    global _segs _seg2pins PINREG_INSET PINREG_DEPTH PINREG_DENSITY PINREG_PREFIX
     if {![info exists _segs]} { build_pin_edge_map }
 
     set core [get_attribute [current_block] core_bbox]
@@ -108,17 +110,9 @@ proc build_pin_regions {} {
             continue
         }
 
-        # region bbox: hug the segment, ratio/absolute depth, clamped into core
-        foreach {cllx clly} [lindex $core 0] break
-        foreach {curx cury} [lindex $core 1] break
-        if {$PINREG_DIST ne ""} {
-            set dist $PINREG_DIST
-        } elseif {$orient eq "vertical"} {
-            set dist [expr {($curx-$cllx) * $PINREG_RATIO}]
-        } else {
-            set dist [expr {($cury-$clly) * $PINREG_RATIO}]
-        }
-        set bbox [_region_bbox_for_segment $x1 $y1 $x2 $y2 $orient $label $core $dist]
+        # region bbox: band starting INSET um inside the core, DEPTH um thick,
+        # length follows the segment
+        set bbox [_region_bbox_for_segment $x1 $y1 $x2 $y2 $orient $label $core $PINREG_INSET $PINREG_DEPTH]
         if {$bbox eq ""} {
             puts "seg$idx: region empty after core clamping, skip"
             continue
@@ -130,7 +124,10 @@ proc build_pin_regions {} {
         }
         # create_bound = moving bound (cells pulled in during placement);
         # use create_region if your flow wants a region instead
-        create_bound -name $rname -type soft -boundary $bbox $allregs
+        # -utilization constrains how full the bound may be packed (20%);
+        # if your version lacks -utilization, use:
+        #   set_attribute [get_bounds $rname] utilization $PINREG_DENSITY
+        create_bound -name $rname -type soft -boundary $bbox             -utilization $PINREG_DENSITY $allregs
         lappend summary [list $idx $rname $nregs $bbox]
         puts [format "seg%-3d %-5s bound %-16s regs=%-5d bbox=%s" $idx $label $rname $nregs $bbox]
     }
