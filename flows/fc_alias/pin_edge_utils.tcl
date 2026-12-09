@@ -32,15 +32,19 @@ proc get_die_segments {} {
     set bnd [get_attribute [current_block] boundary]
     if {$bnd eq ""} { set bnd [get_attribute [current_block] die_bbox] }
     if {$bnd eq ""} { error "no boundary/die_bbox attribute on current_block - check attr names" }
-    # flatten point list: accept {{x y} {x y} ...} or {x1 y1 x2 y2 ...}
-    set pts {}
-    foreach pt $bnd {
-        if {[llength $pt] == 2 && [string is double [lindex $pt 0]]} {
-            lappend pts [lindex $pt 0] [lindex $pt 1]
-        } else {
-            foreach v $pt { lappend pts $v }
-        }
+    # flatten point list: boundary formats vary by version:
+    #   {{x y} {x y} ...} | {x1 y1 x2 y2 ...} | "x1,y1,x2,y2,...,flag"
+    # normalize: commas -> spaces, braces stripped by llength iteration below
+    set flat [string map {, " "} $bnd]
+    set nums {}
+    foreach tok [concat {*}$flat] {
+        if {[string is double -strict $tok]} { lappend nums $tok }
     }
+    # if odd count, trailing tokens are likely integer flags (not coords): drop them
+    while {[llength $nums] % 2 == 1} {
+        set nums [lrange $nums 0 end-1]
+    }
+    set pts $nums
     set n [expr {[llength $pts]/2}]
     if {$n < 2} { error "boundary has fewer than 2 points" }
     # die extents for edge labeling
