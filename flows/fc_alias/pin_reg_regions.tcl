@@ -151,12 +151,28 @@ proc build_pin_regions {} {
         if {[sizeof_collection [get_bounds -quiet $rname]] > 0} {
             remove_bounds [get_bounds $rname]
         }
-        # create_bound = moving bound (cells pulled in during placement);
-        # use create_region if your flow wants a region instead
-        # -utilization constrains how full the bound may be packed (20%);
-        # if your version lacks -utilization, use:
-        #   set_attribute [get_bounds $rname] utilization $PINREG_DENSITY
-        create_bound -name $rname -type soft -boundary $bbox             -utilization $PINREG_DENSITY $allregs
+        # create_bound argument syntax differs across FC versions:
+        # some take a trailing object collection and -utilization, some neither.
+        # try the richest form first and degrade gracefully.
+        if {[catch {
+            create_bound -name $rname -type soft -boundary $bbox \
+                -utilization $PINREG_DENSITY $allregs
+        }]} {
+            if {[catch {
+                create_bound -name $rname -type soft -boundary $bbox $allregs
+            }]} {
+                # minimal form: boundary only, then try to attach cells + density
+                create_bound -name $rname -type soft -boundary $bbox
+                if {[catch {add_to_bound $rname $allregs} e1]} {
+                    if {[catch {set_bounds -name $rname -add $allregs} e2]} {
+                        puts "seg$idx: WARN bound created but cell attach failed - check 'create_bound -help'"
+                        puts "  attach errors: $e1 | $e2"
+                    }
+                }
+            }
+            # density: option not supported in this version, try attribute
+            catch {set_attribute [get_bounds $rname] utilization $PINREG_DENSITY}
+        }
         lappend summary [list $idx $rname $nregs $bbox]
         puts [format "seg%-3d %-5s bound %-16s regs=%-5d bbox=%s" $idx $label $rname $nregs $bbox]
     }
