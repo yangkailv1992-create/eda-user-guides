@@ -26,6 +26,26 @@ proc _in_core {x y core} {
     return [expr {$x >= $llx && $x <= $urx && $y >= $lly && $y <= $ury}]
 }
 
+# bounding box {{llx lly} {urx ury}} derived from the die boundary attribute
+# (core_bbox/die_bbox do not exist on the block class in some FC versions)
+proc _bbox_from_boundary {} {
+    set bnd [get_attribute [current_block] boundary]
+    if {$bnd eq ""} { error "no boundary attribute on current_block" }
+    set flat [string map {, " "} $bnd]
+    set nums {}
+    foreach tok [concat {*}$flat] {
+        if {[string is double -strict $tok]} { lappend nums $tok }
+    }
+    set xmin {} ; set xmax {} ; set ymin {} ; set ymax {}
+    foreach {x y} $nums {
+        if {$xmin eq "" || $x < $xmin} {set xmin $x}
+        if {$xmax eq "" || $x > $xmax} {set xmax $x}
+        if {$ymin eq "" || $y < $ymin} {set ymin $y}
+        if {$ymax eq "" || $y > $ymax} {set ymax $y}
+    }
+    return [list [list $xmin $ymin] [list $xmax $ymax]]
+}
+
 # region band: starts INSET um inside the core from the edge, extends DEPTH um
 # further inward; length along the edge follows the segment. clamped to core.
 # returns bbox {{llx lly} {urx ury}} for the region, or {} if empty
@@ -63,13 +83,21 @@ proc _region_bbox_for_segment {x1 y1 x2 y2 orient label core inset depth} {
 proc regs_connected_to_port {port} {
     set dir [string tolower [get_attribute $port direction]]
     set regs {}
+    # ports with no connected sink/source make fanout/fanin print "No Sinks"/
+    # "No Sources" warnings; catch keeps the loop going and empty results skipped
     if {$dir eq "in" || $dir eq "inout"} {
-        set fo [all_fanout -from [get_object_name $port] -flat -endpoints_only -only_cells]
-        foreach_in_collection c $fo { append_to_collection regs $c }
+        if {![catch {set fo [all_fanout -from [get_object_name $port] -flat -endpoints_only -only_cells]}]} {
+            if {[info exists fo] && [sizeof_collection $fo] > 0} {
+                foreach_in_collection c $fo { append_to_collection regs $c }
+            }
+        }
     }
     if {$dir eq "out" || $dir eq "inout"} {
-        set fi [all_fanin -to [get_object_name $port] -flat -startpoints_only -only_cells]
-        foreach_in_collection c $fi { append_to_collection regs $c }
+        if {![catch {set fi [all_fanin -to [get_object_name $port] -flat -startpoints_only -only_cells]}]} {
+            if {[info exists fi] && [sizeof_collection $fi] > 0} {
+                foreach_in_collection c $fi { append_to_collection regs $c }
+            }
+        }
     }
     # keep only real sequential cells (flip-flops / latches), drop icg/others
     set seq {}
@@ -86,8 +114,9 @@ proc build_pin_regions {} {
     global _segs _seg2pins PINREG_INSET PINREG_DEPTH PINREG_DENSITY PINREG_PREFIX
     if {![info exists _segs]} { build_pin_edge_map }
 
-    set core [get_attribute [current_block] core_bbox]
-    if {$core eq ""} { set core [get_attribute [current_block] die_bbox] }
+    # core_bbox/die_bbox are not block attributes in this FC version;
+    # derive the extents from the die boundary instead
+    set core [_bbox_from_boundary]
 
     set summary {}
     foreach s $_segs {
