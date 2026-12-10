@@ -21,6 +21,9 @@ set PINREG_DENSITY   0.3    ;# target utilization inside the region (~30%)
 set PINREG_DEPTH_MIN 20.0   ;# um: never thinner than this
 set PINREG_DEPTH_MAX 500.0  ;# um: never thicker than this
 set PINREG_MARGIN    20.0   ;# um: margin beyond the pin span at both ends
+set PINREG_TRIM      0.05   ;# fraction of outlier pins trimmed at each end of
+                            ;# the span (5%): a few scattered pins no longer
+                            ;# stretch the region across the whole edge
 set PINREG_PREFIX pinreg    ;# region name prefix
 
 # ---------- helpers ----------
@@ -155,19 +158,34 @@ proc build_pin_regions {} {
         if {![info exists _seg2pins($idx)]} continue
         if {[llength $_seg2pins($idx)] == 0} continue
 
-        # pin distribution span along the edge axis
-        set ps_lo {} ; set ps_hi {}
+        # pin distribution span along the edge axis.
+        # use percentile trimming instead of raw min/max: a few outlier pins
+        # scattered far from the main cluster must not stretch the region
+        # into a thin full-edge strip
+        global PINREG_TRIM
+        set coords {}
         foreach pn $_seg2pins($idx) {
             set p [get_ports -quiet $pn]
             if {[sizeof_collection $p] == 0} continue
             set c [_pin_edge_coord $p $orient]
             if {$c eq ""} continue
-            if {$ps_lo eq "" || $c < $ps_lo} {set ps_lo $c}
-            if {$ps_hi eq "" || $c > $ps_hi} {set ps_hi $c}
+            lappend coords $c
         }
-        if {$ps_lo eq ""} {
+        if {[llength $coords] == 0} {
             puts "seg$idx: no placed pins found, skip"
             continue
+        }
+        set coords [lsort -real $coords]
+        set n [llength $coords]
+        set lo_i [expr {int(floor($n * $PINREG_TRIM))}]
+        set hi_i [expr {$n - 1 - $lo_i}]
+        if {$hi_i < $lo_i} {set hi_i $lo_i}
+        set ps_lo [lindex $coords $lo_i]
+        set ps_hi [lindex $coords $hi_i]
+        set raw_lo [lindex $coords 0] ; set raw_hi [lindex $coords end]
+        if {$raw_lo < $ps_lo || $raw_hi > $ps_hi} {
+            puts [format "seg%d: span trimmed %.1f..%.1f -> %.1f..%.1f (trimmed %d pins at each end)" \
+                $idx $raw_lo $raw_hi $ps_lo $ps_hi $lo_i]
         }
         set ps_lo [expr {$ps_lo - $PINREG_MARGIN}]
         set ps_hi [expr {$ps_hi + $PINREG_MARGIN}]
