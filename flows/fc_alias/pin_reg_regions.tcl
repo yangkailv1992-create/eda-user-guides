@@ -151,28 +151,12 @@ proc build_pin_regions {} {
         if {[sizeof_collection [get_bounds -quiet $rname]] > 0} {
             remove_bounds [get_bounds $rname]
         }
-        # create_bound argument syntax differs across FC versions:
-        # some take a trailing object collection and -utilization, some neither.
-        # try the richest form first and degrade gracefully.
-        if {[catch {
-            create_bound -name $rname -type soft -boundary $bbox \
-                -utilization $PINREG_DENSITY $allregs
-        }]} {
-            if {[catch {
-                create_bound -name $rname -type soft -boundary $bbox $allregs
-            }]} {
-                # minimal form: boundary only, then try to attach cells + density
-                create_bound -name $rname -type soft -boundary $bbox
-                if {[catch {add_to_bound $rname $allregs} e1]} {
-                    if {[catch {set_bounds -name $rname -add $allregs} e2]} {
-                        puts "seg$idx: WARN bound created but cell attach failed - check 'create_bound -help'"
-                        puts "  attach errors: $e1 | $e2"
-                    }
-                }
-            }
-            # density: option not supported in this version, try attribute
-            catch {set_attribute [get_bounds $rname] utilization $PINREG_DENSITY}
-        }
+        # verified on user's FC version via create_bound -help:
+        #   - trailing [cell_and_port_and_group_list] IS supported
+        #   - there is NO -utilization option; density goes through the
+        #     utilization attribute instead
+        create_bound -name $rname -type soft -boundary $bbox $allregs
+        catch {set_attribute [get_bounds $rname] utilization $PINREG_DENSITY}
         lappend summary [list $idx $rname $nregs $bbox]
         puts [format "seg%-3d %-5s bound %-16s regs=%-5d bbox=%s" $idx $label $rname $nregs $bbox]
     }
