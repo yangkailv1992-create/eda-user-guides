@@ -1,5 +1,6 @@
 # pin_reg_regions.tcl — for each die edge segment:
-#   1. find registers directly connected to the pins on that segment
+#   1. find registers directly connected to the DATA pins on that segment
+#      (clock ports are excluded, see _collect_clock_ports)
 #      (all_fanout / all_fanin -flat -endpoints_only -only_cells)
 #   2. create a soft bound inside the core near the segment and constrain
 #      those registers into it
@@ -25,6 +26,8 @@ set PINREG_TRIM      0.05   ;# fraction of outlier pins trimmed at each end of
                             ;# the span (5%): a few scattered pins no longer
                             ;# stretch the region across the whole edge
 set PINREG_PREFIX pinreg    ;# region name prefix
+set PINREG_EXCLUDE_PORTS {} ;# extra port name patterns to skip (e.g. {*clk* *CLK*}),
+                            ;# for clock ports not defined by create_clock in this mode
 
 # ---------- helpers ----------
 proc _in_core {x y core} {
@@ -110,6 +113,37 @@ proc _region_bbox_for_segment {x1 y1 orient label core inset depth ps_lo ps_hi} 
     return [list [list $xlo $ylo] [list $xhi $yhi]]
 }
 
+# ---------- clock port exclusion ----------
+# clock ports fan out to register CK pins through the clock network; tracing them
+# would drag every register of that clock into the region. Only data ports are
+# traced. Clock ports = port sources of all defined clocks (create_clock /
+# create_generated_clock) + PINREG_EXCLUDE_PORTS name patterns.
+proc _collect_clock_ports {} {
+    global _pinreg_clkports PINREG_EXCLUDE_PORTS
+    array unset _pinreg_clkports
+    foreach_in_collection clk [get_clocks -quiet *] {
+        if {[catch {set src [get_attribute $clk sources]}] || $src eq ""} continue
+        foreach_in_collection s $src {
+            if {[get_attribute $s object_class] eq "port"} {
+                set _pinreg_clkports([get_object_name $s]) 1
+            }
+        }
+    }
+    foreach pat $PINREG_EXCLUDE_PORTS {
+        foreach_in_collection p [get_ports -quiet $pat] {
+            set _pinreg_clkports([get_object_name $p]) 1
+        }
+    }
+    set n [array size _pinreg_clkports]
+    puts "pinreg: $n clock port(s) excluded from tracing: [lsort [array names _pinreg_clkports]]"
+    return $n
+}
+
+proc _is_clock_port {pn} {
+    global _pinreg_clkports
+    return [info exists _pinreg_clkports($pn)]
+}
+
 # ---------- step 1: find registers directly connected to a port ----------
 # input port  -> all_fanout (data launched from outside into the die)
 # output port -> all_fanin  (data captured and driven out)
@@ -151,6 +185,7 @@ proc build_pin_regions {} {
     # core_bbox/die_bbox are not block attributes in this FC version;
     # derive the extents from the die boundary instead
     set core [_bbox_from_boundary]
+    _collect_clock_ports
 
     set summary {}
     foreach s $_segs {
@@ -165,6 +200,7 @@ proc build_pin_regions {} {
         global PINREG_TRIM
         set coords {}
         foreach pn $_seg2pins($idx) {
+            if {[_is_clock_port $pn]} continue
             set p [get_ports -quiet $pn]
             if {[sizeof_collection $p] == 0} continue
             set c [_pin_edge_coord $p $orient]
@@ -193,6 +229,7 @@ proc build_pin_regions {} {
         # collect registers of all pins on this segment
         set allregs {}
         foreach pn $_seg2pins($idx) {
+            if {[_is_clock_port $pn]} continue
             set p [get_ports -quiet $pn]
             if {[sizeof_collection $p] == 0} continue
             foreach_in_collection r [regs_connected_to_port $p] {
