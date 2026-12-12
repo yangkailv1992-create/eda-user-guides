@@ -210,6 +210,23 @@ proc regs_connected_to_port {port} {
     return $out
 }
 
+# "reg : seg2 {portA portB} | seg3 {portC}" for a shared register
+proc _shared_reg_line {rn} {
+    global _pinreg_shared _pinreg_regports
+    set parts {}
+    foreach sg $_pinreg_shared($rn) {
+        set ports {}
+        if {[info exists _pinreg_regports($rn)]} {
+            foreach sp $_pinreg_regports($rn) {
+                if {[lindex $sp 0] == $sg} { lappend ports [lindex $sp 1] }
+            }
+        }
+        if {[llength $ports] == 0} { set ports {?} }
+        lappend parts "seg$sg \{[join [lsort -unique $ports] { }]\}"
+    }
+    return [format "%-50s : %s" $rn [join $parts " | "]]
+}
+
 proc _write_rpt {fname lines} {
     global PINREG_RPT_DIR
     set f [file join $PINREG_RPT_DIR $fname]
@@ -292,8 +309,21 @@ proc build_pin_regions {args} {
     set core [_bbox_from_boundary]
     _collect_clock_ports
 
-    global _pinreg_noconn _pinreg_excl _pinreg_owner _pinreg_shared
+    global _pinreg_noconn _pinreg_excl _pinreg_owner _pinreg_shared _pinreg_regports
     array unset _pinreg_noconn ; array unset _pinreg_excl
+    # _pinreg_regports(reg) = {{seg port} ...}: which ports of which segments
+    # reach the reg. Entries of segments processed in this run are refreshed.
+    if {![info exists _pinreg_regports] || $use_all} {
+        array unset _pinreg_regports ; array set _pinreg_regports {}
+    } else {
+        foreach rn [array names _pinreg_regports] {
+            set keep {}
+            foreach sp $_pinreg_regports($rn) {
+                if {[lsearch -exact $seg_sel [lindex $sp 0]] < 0} { lappend keep $sp }
+            }
+            if {[llength $keep]} { set _pinreg_regports($rn) $keep } else { unset _pinreg_regports($rn) }
+        }
+    }
     if {![info exists _pinreg_owner]}  { array set _pinreg_owner {} }
     if {![info exists _pinreg_shared]} { array set _pinreg_shared {} }
     # -all is a full rebuild: forget shared-reg decisions of earlier runs
@@ -349,6 +379,7 @@ proc build_pin_regions {args} {
             if {[sizeof_collection $p] == 0} continue
             foreach r [regs_connected_to_port $p] {
                 foreach {rn robj} $r break
+                lappend _pinreg_regports($rn) [list $idx $pn]
                 if {[info exists seen($idx,$rn)]} continue
                 set seen($idx,$rn) 1
                 set cellobj($rn) $robj
@@ -392,8 +423,12 @@ proc build_pin_regions {args} {
                 set segs [lsort -unique -integer [concat $segs $_pinreg_shared($rn)]]
             }
             set _pinreg_shared($rn) [lsort -unique -integer $segs]
-            lappend shared_lines [format "%-60s seg %s" $rn $_pinreg_shared($rn)]
+            lappend shared_lines [_shared_reg_line $rn]
         }
+    }
+    if {[llength $shared_lines]} {
+        puts "shared registers (pins on more than one segment -> no bound):"
+        foreach l [lsort $shared_lines] { puts "  $l" }
     }
 
     # ===== pass 2: create bounds =====
