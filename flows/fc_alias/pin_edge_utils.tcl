@@ -4,6 +4,8 @@
 #   set groups [group_pins_by_edge]        ;# returns edge-indexed array as a dict-like list
 #   get_pins_on_segment <seg_index>        ;# pins on one boundary segment
 #   report_pin_edges                       ;# printable summary
+#   report_pin_ranges                      ;# per segment: pin count + pin position range
+#                                          ;# (also printed by build_pin_edge_map)
 #
 # Verified: NO — attribute names (boundary/die_bbox, port bbox) depend on FC version.
 # Check with: list_attributes -class block -application / -class port -application
@@ -77,11 +79,15 @@ proc get_die_segments {} {
 }
 
 # ---------- pin -> nearest segment ----------
-proc pin_segment {p segs} {
+# center point {x y} of a port from its bbox, {} if the port is unplaced
+proc _pin_center {p} {
     set bb [get_attribute $p bbox]
-    if {$bb eq ""} { return -1 }
-    set x [expr {([lindex $bb 0 0]+[lindex $bb 1 0])/2.0}]
-    set y [expr {([lindex $bb 0 1]+[lindex $bb 1 1])/2.0}]
+    if {$bb eq ""} { return {} }
+    return [list [expr {([lindex $bb 0 0]+[lindex $bb 1 0])/2.0}] \
+                 [expr {([lindex $bb 0 1]+[lindex $bb 1 1])/2.0}]]
+}
+
+proc _seg_for_point {x y segs} {
     set best -1 ; set bestd 1e18
     foreach s $segs {
         foreach {idx x1 y1 x2 y2 ori label} $s break
@@ -91,22 +97,65 @@ proc pin_segment {p segs} {
     return $best
 }
 
+proc pin_segment {p segs} {
+    set c [_pin_center $p]
+    if {$c eq ""} { return -1 }
+    return [_seg_for_point [lindex $c 0] [lindex $c 1] $segs]
+}
+
 # cache: _pin2seg(port_name) = segment index, _segs = segment list
 proc build_pin_edge_map {} {
-    global _pin2seg _segs _seg2pins
+    global _pin2seg _segs _seg2pins _pinxy
     set _segs [get_die_segments]
-    array unset _pin2seg  ; array unset _seg2pins
+    array unset _pin2seg  ; array unset _seg2pins ; array unset _pinxy
     array set _seg2pins {}
     # NOTE: [all_inputs; all_outputs] is NOT a union in Tcl - it returns only
     # the last command's result. Use get_ports * to cover inputs, outputs,
     # inout and PG pins (filter afterwards if needed).
     foreach_in_collection p [get_ports *] {
         set nm [get_object_name $p]
-        set si [pin_segment $p $_segs]
+        set c [_pin_center $p]
+        if {$c eq ""} {
+            set si -1
+        } else {
+            set _pinxy($nm) $c
+            set si [_seg_for_point [lindex $c 0] [lindex $c 1] $_segs]
+        }
         set _pin2seg($nm) $si
         lappend _seg2pins($si) $nm
     }
     puts "mapped [array size _pin2seg] pins onto [llength $_segs] segments"
+    report_pin_ranges
+}
+
+# per segment: pin count and the position range of its pins along the edge,
+# from the first pin to the last pin (pin centers), e.g.
+#   segment1  1000  {0 10} -> {0 500}
+proc report_pin_ranges {} {
+    global _segs _seg2pins _pinxy
+    if {![info exists _segs]} { build_pin_edge_map ; return }
+    foreach s $_segs {
+        foreach {idx x1 y1 x2 y2 ori label} $s break
+        set cnt 0
+        if {[info exists _seg2pins($idx)]} { set cnt [llength $_seg2pins($idx)] }
+        if {$cnt == 0} {
+            puts [format "segment%-3d %6d  %-6s -" $idx 0 $label]
+            continue
+        }
+        # sort along the edge axis: y for vertical, x otherwise
+        set ax [expr {$ori eq "vertical" ? 1 : 0}]
+        set lo {} ; set hi {}
+        foreach nm $_seg2pins($idx) {
+            set c $_pinxy($nm)
+            if {$lo eq "" || [lindex $c $ax] < [lindex $lo $ax]} { set lo $c }
+            if {$hi eq "" || [lindex $c $ax] > [lindex $hi $ax]} { set hi $c }
+        }
+        puts [format "segment%-3d %6d  %-6s {%g %g} -> {%g %g}" $idx $cnt $label \
+            [lindex $lo 0] [lindex $lo 1] [lindex $hi 0] [lindex $hi 1]]
+    }
+    if {[info exists _seg2pins(-1)]} {
+        puts [format "unplaced   %6d  (ports without bbox)" [llength $_seg2pins(-1)]]
+    }
 }
 
 proc get_pins_on_segment {idx} {
