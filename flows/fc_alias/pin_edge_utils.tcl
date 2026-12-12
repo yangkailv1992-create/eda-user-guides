@@ -146,13 +146,14 @@ proc build_pin_edge_map {} {
 proc report_pin_ranges {} {
     global _segs _seg2pins _pinxy
     if {![info exists _segs]} { build_pin_edge_map ; return }
+    puts [format "%-10s %6s  %-6s  %-43s  %-46s  %9s" segment pins side "edge (from)-(to)" "pin range (first -> last)" span]
     foreach s $_segs {
         foreach {idx x1 y1 x2 y2 ori label} $s break
-        set seg [format "(%g,%g)-(%g,%g)" $x1 $y1 $x2 $y2]
+        set seg [format "(%9.2f,%9.2f)-(%9.2f,%9.2f)" $x1 $y1 $x2 $y2]
         set cnt 0
         if {[info exists _seg2pins($idx)]} { set cnt [llength $_seg2pins($idx)] }
         if {$cnt == 0} {
-            puts [format "segment%-3d %6d  %-6s %s  -" $idx 0 $label $seg]
+            puts [format "%-10s %6d  %-6s  %s  %-46s  %9s" "segment$idx" 0 $label $seg "-" "-"]
             continue
         }
         set dx [expr {$x2-$x1}] ; set dy [expr {$y2-$y1}]
@@ -165,12 +166,12 @@ proc report_pin_ranges {} {
         }
         set len [expr {hypot($dx,$dy)}]
         set span [expr {$len > 0 ? ($thi-$tlo)/$len : 0}]
-        puts [format "segment%-3d %6d  %-6s %s  {%g %g} -> {%g %g}  span=%g" \
-            $idx $cnt $label $seg \
+        puts [format "%-10s %6d  %-6s  %s  {%9.2f %9.2f} -> {%9.2f %9.2f}  %9.2f" \
+            "segment$idx" $cnt $label $seg \
             [lindex $lo 0] [lindex $lo 1] [lindex $hi 0] [lindex $hi 1] $span]
     }
     if {[info exists _seg2pins(-1)]} {
-        puts [format "unplaced   %6d  (ports without bbox)" [llength $_seg2pins(-1)]]
+        puts [format "%-10s %6d  (ports without bbox)" unplaced [llength $_seg2pins(-1)]]
     }
 }
 
@@ -204,6 +205,6 @@ proc report_pin_edges {} {
         foreach {idx x1 y1 x2 y2 ori label} $s break
         set cnt 0
         if {[info exists _seg2pins($idx)]} { set cnt [llength $_seg2pins($idx)] }
-        puts [format "seg %-3d %-6s (%g,%g)-(%g,%g)  pins=%d" $idx $label $x1 $y1 $x2 $y2 $cnt]
+        puts [format "%-10s %-6s  (%9.2f,%9.2f)-(%9.2f,%9.2f)  pins=%6d" "seg$idx" $label $x1 $y1 $x2 $y2 $cnt]
     }
 }
