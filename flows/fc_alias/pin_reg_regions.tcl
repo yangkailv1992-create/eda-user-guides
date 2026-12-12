@@ -26,6 +26,11 @@ set PINREG_TRIM      0.05   ;# fraction of outlier pins trimmed at each end of
                             ;# the span (5%): a few scattered pins no longer
                             ;# stretch the region across the whole edge
 set PINREG_PREFIX pinreg    ;# region name prefix
+set PINREG_ICG_REF_PATTERNS  {*CKGT* *ICG* *CKLNQ* *CKLHQ* *CLKGATE*} ;# lib cell (ref_name)
+                            ;# patterns treated as ICG -> never bounded (adjust to your lib)
+set PINREG_SYNC_REF_PATTERNS {*SYNC*}  ;# lib cell patterns treated as synchronizer cells
+set PINREG_SYNC_NAME_PATTERNS {}       ;# optional instance name patterns, e.g. {*sync_reg* *_meta_reg*}
+set PINREG_RPT_DIR .        ;# where the pinreg_*.rpt detail reports are written
 set PINREG_EXCLUDE_PORTS {} ;# extra port name patterns to skip (e.g. {*clk* *CLK*}),
                             ;# for clock ports not defined by create_clock in this mode
 
@@ -145,36 +150,73 @@ proc _is_clock_port {pn} {
 }
 
 # ---------- step 1: find registers directly connected to a port ----------
+# "icg" / "sync" if the cell must not be bounded, "" otherwise
+proc _excluded_reg_type {c} {
+    global PINREG_ICG_REF_PATTERNS PINREG_SYNC_REF_PATTERNS PINREG_SYNC_NAME_PATTERNS
+    if {![catch {set v [get_attribute -quiet $c is_integrated_clock_gating_cell]}] \
+        && [string is true -strict $v]} { return icg }
+    set ref ""
+    catch {set ref [get_attribute $c ref_name]}
+    foreach pat $PINREG_ICG_REF_PATTERNS  { if {[string match -nocase $pat $ref]} { return icg } }
+    foreach pat $PINREG_SYNC_REF_PATTERNS { if {[string match -nocase $pat $ref]} { return sync } }
+    set nm [get_object_name $c]
+    foreach pat $PINREG_SYNC_NAME_PATTERNS { if {[string match $pat $nm]} { return sync } }
+    return ""
+}
+
 # input port  -> all_fanout (data launched from outside into the die)
 # output port -> all_fanin  (data captured and driven out)
 # inout       -> both
+# Returns the bound-able registers (FF/latch, not ICG/sync) as a list of
+# {name cell_object}. Side effects (globals):
+#   _pinreg_noconn(port) = "no sinks" | "no sources" | "no sinks/no sources"
+#   _pinreg_excl(cell)   = icg | sync
 proc regs_connected_to_port {port} {
+    global _pinreg_noconn _pinreg_excl
+    set pn  [get_object_name $port]
     set dir [string tolower [get_attribute $port direction]]
-    set regs {}
-    # ports with no connected sink/source make fanout/fanin print "No Sinks"/
-    # "No Sources" warnings; catch keeps the loop going and empty results skipped
+    set cells {}
+    set nc {}
     if {$dir eq "in" || $dir eq "inout"} {
-        if {![catch {set fo [all_fanout -from [get_object_name $port] -flat -endpoints_only -only_cells]}]} {
-            if {[info exists fo] && [sizeof_collection $fo] > 0} {
-                foreach_in_collection c $fo { append_to_collection regs $c }
-            }
+        set fo {}
+        if {[catch {set fo [all_fanout -from $pn -flat -endpoints_only -only_cells]}] \
+            || [sizeof_collection $fo] == 0} {
+            lappend nc "no sinks"
+        } else {
+            foreach_in_collection c $fo { lappend cells $c }
         }
     }
     if {$dir eq "out" || $dir eq "inout"} {
-        if {![catch {set fi [all_fanin -to [get_object_name $port] -flat -startpoints_only -only_cells]}]} {
-            if {[info exists fi] && [sizeof_collection $fi] > 0} {
-                foreach_in_collection c $fi { append_to_collection regs $c }
-            }
+        set fi {}
+        if {[catch {set fi [all_fanin -to $pn -flat -startpoints_only -only_cells]}] \
+            || [sizeof_collection $fi] == 0} {
+            lappend nc "no sources"
+        } else {
+            foreach_in_collection c $fi { lappend cells $c }
         }
     }
-    # keep only real sequential cells (flip-flops / latches), drop icg/others
-    set seq {}
-    foreach_in_collection c $regs {
-        if {[get_attribute $c is_sequential]} {
-            append_to_collection seq $c
-        }
+    # inout: only "no connection" if both directions are empty
+    if {[llength $nc] > 0 && [llength $cells] == 0} {
+        set _pinreg_noconn($pn) [join $nc /]
+        return {}
     }
-    return $seq
+    set out {}
+    foreach c $cells {
+        if {![string is true -strict [get_attribute $c is_sequential]]} continue
+        set t [_excluded_reg_type $c]
+        if {$t ne ""} { set _pinreg_excl([get_object_name $c]) $t ; continue }
+        lappend out [list [get_object_name $c] $c]
+    }
+    return $out
+}
+
+proc _write_rpt {fname lines} {
+    global PINREG_RPT_DIR
+    set f [file join $PINREG_RPT_DIR $fname]
+    if {[catch {set fh [open $f w]}]} { return "" }
+    foreach l $lines { puts $fh $l }
+    close $fh
+    return $f
 }
 
 # ---------- step 2: per-segment region creation ----------
@@ -250,7 +292,15 @@ proc build_pin_regions {args} {
     set core [_bbox_from_boundary]
     _collect_clock_ports
 
-    set summary {}
+    global _pinreg_noconn _pinreg_excl _pinreg_owner _pinreg_shared
+    array unset _pinreg_noconn ; array unset _pinreg_excl
+    if {![info exists _pinreg_owner]}  { array set _pinreg_owner {} }
+    if {![info exists _pinreg_shared]} { array set _pinreg_shared {} }
+    # -all is a full rebuild: forget shared-reg decisions of earlier runs
+    if {$use_all} { array unset _pinreg_shared ; array set _pinreg_shared {} }
+
+    # ===== pass 1: per segment, pin span + bound-able registers =====
+    set run_segs {}
     foreach s $_segs {
         foreach {idx x1 y1 x2 y2 orient label} $s break
         if {!$use_all && [lsearch -exact $seg_sel $idx] < 0} continue
@@ -287,22 +337,86 @@ proc build_pin_regions {args} {
             puts [format "seg%d: span trimmed %.1f..%.1f -> %.1f..%.1f (trimmed %d pins at each end)" \
                 $idx $raw_lo $raw_hi $ps_lo $ps_hi $lo_i]
         }
-        set ps_lo [expr {$ps_lo - $PINREG_MARGIN}]
-        set ps_hi [expr {$ps_hi + $PINREG_MARGIN}]
+        set span($idx) [list [expr {$ps_lo - $PINREG_MARGIN}] [expr {$ps_hi + $PINREG_MARGIN}]]
+        set geo($idx)  [list $x1 $y1 $orient $label]
 
-        # collect registers of all pins on this segment
-        set allregs {}
+        # registers of all data pins on this segment (unique per segment)
+        set regs($idx) {}
+        set nc_cnt 0
         foreach pn $_seg2pins($idx) {
             if {[_is_clock_port $pn]} continue
             set p [get_ports -quiet $pn]
             if {[sizeof_collection $p] == 0} continue
-            foreach_in_collection r [regs_connected_to_port $p] {
-                append_to_collection allregs $r
+            foreach r [regs_connected_to_port $p] {
+                foreach {rn robj} $r break
+                if {[info exists seen($idx,$rn)]} continue
+                set seen($idx,$rn) 1
+                set cellobj($rn) $robj
+                lappend regs($idx) $rn
+            }
+            if {[info exists _pinreg_noconn($pn)]} {
+                puts [format "seg%-3d port %-40s : %s (ignored)" $idx $pn $_pinreg_noconn($pn)]
+                incr nc_cnt
             }
         }
-        set nregs [sizeof_collection $allregs]
+        set noconn_cnt($idx) $nc_cnt
+        lappend run_segs $idx
+        # this segment's bound is rebuilt: drop its old ownership records
+        foreach rn [array names _pinreg_owner] {
+            if {$_pinreg_owner($rn) == $idx} { unset _pinreg_owner($rn) }
+        }
+    }
+
+    # ===== shared registers: talk to pins of more than one segment =====
+    # -> removed from every pinreg bound and left unconstrained
+    foreach idx $run_segs {
+        foreach rn $regs($idx) { lappend reg_segs($rn) $idx }
+    }
+    set shared_lines {}
+    foreach rn [array names reg_segs] {
+        set segs $reg_segs($rn)
+        # owned by a bound from an earlier run (segment not rebuilt now)
+        if {[info exists _pinreg_owner($rn)]} {
+            set old $_pinreg_owner($rn)
+            lappend segs $old
+            set ob [get_bounds -quiet "${PINREG_PREFIX}_seg${old}"]
+            if {[sizeof_collection $ob] > 0} {
+                if {[catch {remove_from_bound $ob $cellobj($rn)} err]} {
+                    puts "Warning: remove_from_bound failed for $rn from seg$old: $err"
+                }
+            }
+            unset _pinreg_owner($rn)
+        }
+        if {[llength $segs] > 1 || [info exists _pinreg_shared($rn)]} {
+            if {[info exists _pinreg_shared($rn)]} {
+                set segs [lsort -unique -integer [concat $segs $_pinreg_shared($rn)]]
+            }
+            set _pinreg_shared($rn) [lsort -unique -integer $segs]
+            lappend shared_lines [format "%-60s seg %s" $rn $_pinreg_shared($rn)]
+        }
+    }
+
+    # ===== pass 2: create bounds =====
+    set summary {}
+    foreach idx $run_segs {
+        foreach {x1 y1 orient label} $geo($idx) break
+        foreach {ps_lo ps_hi} $span($idx) break
+        set allregs {}
+        set names {}
+        set nshared 0
+        foreach rn $regs($idx) {
+            if {[info exists _pinreg_shared($rn)]} { incr nshared ; continue }
+            append_to_collection allregs $cellobj($rn)
+            lappend names $rn
+        }
+        set nregs [llength $names]
+        set rname "${PINREG_PREFIX}_seg${idx}"
+        # remove stale region with the same name (rerun safety)
+        if {[sizeof_collection [get_bounds -quiet $rname]] > 0} {
+            remove_bounds [get_bounds $rname]
+        }
         if {$nregs == 0} {
-            puts "seg$idx: no directly-connected registers, skip"
+            puts "seg$idx: no bound-able registers (shared=$nshared no_conn_ports=$noconn_cnt($idx)), skip"
             continue
         }
 
@@ -324,20 +438,34 @@ proc build_pin_regions {args} {
             puts "seg$idx: region empty after core clamping, skip"
             continue
         }
-        set rname "${PINREG_PREFIX}_seg${idx}"
-        # remove stale region with the same name (rerun safety)
-        if {[sizeof_collection [get_bounds -quiet $rname]] > 0} {
-            remove_bounds [get_bounds $rname]
-        }
         # verified on user's FC version via create_bound -help:
         #   - trailing [cell_and_port_and_group_list] IS supported
         #   - there is NO -utilization option; density is inherent in the
         #     depth sizing above (region area ~ cell area / density)
         create_bound -name $rname -type soft -boundary $bbox $allregs
+        foreach rn $names { set _pinreg_owner($rn) $idx }
         lappend summary [list $idx $rname $nregs $bbox]
-        puts [format "seg%-3d %-5s bound %-16s regs=%-5d depth=%.1f len=%.1f bbox=%s" \
-            $idx $label $rname $nregs $depth $length $bbox]
+        puts [format "seg%-3d %-6s bound %-16s regs=%-6d shared_out=%-5d depth=%.1f len=%.1f bbox=%s" \
+            $idx $label $rname $nregs $nshared $depth $length $bbox]
     }
+
+    # ===== summary + detail reports =====
+    set nc_lines {}
+    foreach pn [lsort [array names _pinreg_noconn]] {
+        lappend nc_lines [format "%-50s %s" $pn $_pinreg_noconn($pn)]
+    }
+    set ex_lines {}
+    set n_icg 0 ; set n_sync 0
+    foreach cn [lsort [array names _pinreg_excl]] {
+        lappend ex_lines [format "%-60s %s" $cn $_pinreg_excl($cn)]
+        if {$_pinreg_excl($cn) eq "icg"} {incr n_icg} else {incr n_sync}
+    }
+    set f1 [_write_rpt pinreg_noconn_ports.rpt $nc_lines]
+    set f2 [_write_rpt pinreg_excluded_cells.rpt $ex_lines]
+    set f3 [_write_rpt pinreg_shared_regs.rpt [lsort $shared_lines]]
+    puts [format "pinreg summary: no-sink/no-source ports=%d  icg excluded=%d  sync excluded=%d  shared regs (no bound)=%d" \
+        [llength $nc_lines] $n_icg $n_sync [llength $shared_lines]]
+    puts "pinreg reports: $f1 $f2 $f3"
     return $summary
 }
 
