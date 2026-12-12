@@ -130,28 +130,35 @@ proc build_pin_edge_map {} {
 
 # per segment: pin count and the position range of its pins along the edge,
 # from the first pin to the last pin (pin centers), e.g.
-#   segment1  1000  {0 10} -> {0 500}
+#   segment1  1000  left  (0,0)-(0,2217.6)  {0 10} -> {0 500}
+# Works for any polygon edge (vertical / horizontal / diagonal): pins are
+# ordered by their projection onto the segment direction (x1,y1)->(x2,y2),
+# so "first -> last" always follows the edge's own direction.
 proc report_pin_ranges {} {
     global _segs _seg2pins _pinxy
     if {![info exists _segs]} { build_pin_edge_map ; return }
     foreach s $_segs {
         foreach {idx x1 y1 x2 y2 ori label} $s break
+        set seg [format "(%g,%g)-(%g,%g)" $x1 $y1 $x2 $y2]
         set cnt 0
         if {[info exists _seg2pins($idx)]} { set cnt [llength $_seg2pins($idx)] }
         if {$cnt == 0} {
-            puts [format "segment%-3d %6d  %-6s -" $idx 0 $label]
+            puts [format "segment%-3d %6d  %-6s %-10s %s  -" $idx 0 $label $ori $seg]
             continue
         }
-        # sort along the edge axis: y for vertical, x otherwise
-        set ax [expr {$ori eq "vertical" ? 1 : 0}]
-        set lo {} ; set hi {}
+        set dx [expr {$x2-$x1}] ; set dy [expr {$y2-$y1}]
+        set lo {} ; set hi {} ; set tlo 0 ; set thi 0
         foreach nm $_seg2pins($idx) {
             set c $_pinxy($nm)
-            if {$lo eq "" || [lindex $c $ax] < [lindex $lo $ax]} { set lo $c }
-            if {$hi eq "" || [lindex $c $ax] > [lindex $hi $ax]} { set hi $c }
+            set t [expr {([lindex $c 0]-$x1)*$dx + ([lindex $c 1]-$y1)*$dy}]
+            if {$lo eq "" || $t < $tlo} { set lo $c ; set tlo $t }
+            if {$hi eq "" || $t > $thi} { set hi $c ; set thi $t }
         }
-        puts [format "segment%-3d %6d  %-6s {%g %g} -> {%g %g}" $idx $cnt $label \
-            [lindex $lo 0] [lindex $lo 1] [lindex $hi 0] [lindex $hi 1]]
+        set len [expr {hypot($dx,$dy)}]
+        set span [expr {$len > 0 ? ($thi-$tlo)/$len : 0}]
+        puts [format "segment%-3d %6d  %-6s %-10s %s  {%g %g} -> {%g %g}  span=%g" \
+            $idx $cnt $label $ori $seg \
+            [lindex $lo 0] [lindex $lo 1] [lindex $hi 0] [lindex $hi 1] $span]
     }
     if {[info exists _seg2pins(-1)]} {
         puts [format "unplaced   %6d  (ports without bbox)" [llength $_seg2pins(-1)]]
