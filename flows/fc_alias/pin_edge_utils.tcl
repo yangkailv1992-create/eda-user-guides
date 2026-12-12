@@ -30,7 +30,7 @@ proc _seg_orientation {x1 y1 x2 y2} {
 # ---------- boundary -> segments ----------
 proc get_die_segments {} {
     # returns list of segments: {index x1 y1 x2 y2 orient label}
-    # label like "left"/"right"/"bottom"/"top" for axis-aligned segs, else "diag"
+    # label: left/right/bottom/top (diagonal edges get their dominant side)
     set bnd [get_attribute [current_block] boundary]
     if {$bnd eq ""} { set bnd [get_attribute [current_block] die_bbox] }
     if {$bnd eq ""} { error "no boundary/die_bbox attribute on current_block - check attr names" }
@@ -71,7 +71,16 @@ proc get_die_segments {} {
         } elseif {$ori eq "horizontal"} {
             set label [expr {$my <= ($ymin+$ymax)/2.0 ? "bottom" : "top"}]
         } else {
-            set label "diag"
+            # diagonal edge: label by the dominant direction of its midpoint
+            # relative to the die center (normalized by die half-size)
+            set hw [expr {($xmax-$xmin)/2.0}] ; set hh [expr {($ymax-$ymin)/2.0}]
+            set nx [expr {$hw > 0 ? ($mx-($xmin+$xmax)/2.0)/$hw : 0}]
+            set ny [expr {$hh > 0 ? ($my-($ymin+$ymax)/2.0)/$hh : 0}]
+            if {abs($nx) >= abs($ny)} {
+                set label [expr {$nx < 0 ? "left" : "right"}]
+            } else {
+                set label [expr {$ny < 0 ? "bottom" : "top"}]
+            }
         }
         lappend segs [list $i $x1 $y1 $x2 $y2 $ori $label]
     }
@@ -143,7 +152,7 @@ proc report_pin_ranges {} {
         set cnt 0
         if {[info exists _seg2pins($idx)]} { set cnt [llength $_seg2pins($idx)] }
         if {$cnt == 0} {
-            puts [format "segment%-3d %6d  %-6s %-10s %s  -" $idx 0 $label $ori $seg]
+            puts [format "segment%-3d %6d  %-6s %s  -" $idx 0 $label $seg]
             continue
         }
         set dx [expr {$x2-$x1}] ; set dy [expr {$y2-$y1}]
@@ -156,8 +165,8 @@ proc report_pin_ranges {} {
         }
         set len [expr {hypot($dx,$dy)}]
         set span [expr {$len > 0 ? ($thi-$tlo)/$len : 0}]
-        puts [format "segment%-3d %6d  %-6s %-10s %s  {%g %g} -> {%g %g}  span=%g" \
-            $idx $cnt $label $ori $seg \
+        puts [format "segment%-3d %6d  %-6s %s  {%g %g} -> {%g %g}  span=%g" \
+            $idx $cnt $label $seg \
             [lindex $lo 0] [lindex $lo 1] [lindex $hi 0] [lindex $hi 1] $span]
     }
     if {[info exists _seg2pins(-1)]} {
@@ -195,6 +204,6 @@ proc report_pin_edges {} {
         foreach {idx x1 y1 x2 y2 ori label} $s break
         set cnt 0
         if {[info exists _seg2pins($idx)]} { set cnt [llength $_seg2pins($idx)] }
-        puts [format "seg %-3d %-6s %-10s (%g,%g)-(%g,%g)  pins=%d" $idx $label $ori $x1 $y1 $x2 $y2 $cnt]
+        puts [format "seg %-3d %-6s (%g,%g)-(%g,%g)  pins=%d" $idx $label $x1 $y1 $x2 $y2 $cnt]
     }
 }
