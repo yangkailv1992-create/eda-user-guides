@@ -17,8 +17,8 @@
 # Verified: create_bound syntax confirmed against the user's version
 #           (trailing [cell_and_port_and_group_list] OK, no -utilization option)
 #
-set PINREG_INSET     100.0  ;# um: gap between edge and region start
-set PINREG_DENSITY   0.3    ;# target utilization inside the region (~30%)
+set PINREG_INSET     100.0  ;# um: gap between edge and region start (default of -region_pin_dis)
+set PINREG_DENSITY   0.3    ;# target utilization inside the region (default of -density)
 set PINREG_DEPTH_MIN 20.0   ;# um: never thinner than this
 set PINREG_DEPTH_MAX 500.0  ;# um: never thicker than this
 set PINREG_MARGIN    20.0   ;# um: margin beyond the pin span at both ends
@@ -178,9 +178,62 @@ proc regs_connected_to_port {port} {
 }
 
 # ---------- step 2: per-segment region creation ----------
-proc build_pin_regions {} {
+# build_pin_regions -all | -segment {i j ...} [-region_pin_dis um] [-density ratio]
+#   -all             : create a region for every segment that has pins
+#   -segment {1 2 3} : only the listed segment indices (see report_pin_ranges)
+#   -region_pin_dis  : distance from the pin edge to the region start, um
+#                      (default PINREG_INSET)
+#   -density         : target register density inside the region, 0..1
+#                      (default PINREG_DENSITY)
+proc _build_pin_regions_usage {} {
+    return "usage: build_pin_regions -all | -segment {i j ...} \[-region_pin_dis um\] \[-density 0..1\]"
+}
+
+proc build_pin_regions {args} {
     global _segs _seg2pins PINREG_INSET PINREG_DENSITY PINREG_DEPTH_MIN PINREG_DEPTH_MAX PINREG_MARGIN PINREG_PREFIX
+
+    # ---- argument parsing ----
+    set use_all 0
+    set seg_sel {}
+    set inset   $PINREG_INSET
+    set density $PINREG_DENSITY
+    set n [llength $args]
+    for {set i 0} {$i < $n} {incr i} {
+        set a [lindex $args $i]
+        switch -- $a {
+            -all            { set use_all 1 }
+            -segment        { set seg_sel [lindex $args [incr i]] }
+            -region_pin_dis { set inset   [lindex $args [incr i]] }
+            -density        { set density [lindex $args [incr i]] }
+            default         { error "unknown option '$a'\n[_build_pin_regions_usage]" }
+        }
+    }
+    if {$use_all && [llength $seg_sel] > 0} {
+        error "-all and -segment are mutually exclusive\n[_build_pin_regions_usage]"
+    }
+    if {!$use_all && [llength $seg_sel] == 0} {
+        error "specify -all or -segment {i j ...}\n[_build_pin_regions_usage]"
+    }
+    if {![string is double -strict $inset] || $inset < 0} {
+        error "-region_pin_dis must be a number >= 0, got '$inset'"
+    }
+    if {![string is double -strict $density] || $density <= 0 || $density > 1} {
+        error "-density must be in (0,1], got '$density'"
+    }
+    foreach k $seg_sel {
+        if {![string is integer -strict $k]} { error "-segment index '$k' is not an integer" }
+    }
+
     if {![info exists _segs]} { build_pin_edge_map }
+    if {!$use_all} {
+        set valid {}
+        foreach s $_segs { lappend valid [lindex $s 0] }
+        foreach k $seg_sel {
+            if {[lsearch -exact $valid $k] < 0} { error "segment $k does not exist (valid: $valid)" }
+        }
+    }
+    puts [format "build_pin_regions: segments=%s region_pin_dis=%g density=%g" \
+        [expr {$use_all ? "all" : $seg_sel}] $inset $density]
 
     # core_bbox/die_bbox are not block attributes in this FC version;
     # derive the extents from the die boundary instead
@@ -190,6 +243,7 @@ proc build_pin_regions {} {
     set summary {}
     foreach s $_segs {
         foreach {idx x1 y1 x2 y2 orient label} $s break
+        if {!$use_all && [lsearch -exact $seg_sel $idx] < 0} continue
         if {![info exists _seg2pins($idx)]} continue
         if {[llength $_seg2pins($idx)] == 0} continue
 
@@ -248,14 +302,14 @@ proc build_pin_regions {} {
         set length [expr {$ps_hi - $ps_lo}]
         set cellarea [_cells_area $allregs]
         if {$length > 0 && $cellarea > 0} {
-            set depth [expr {$cellarea / ($length * $PINREG_DENSITY)}]
+            set depth [expr {$cellarea / ($length * $density)}]
         } else {
             set depth $PINREG_DEPTH_MIN
         }
         if {$depth < $PINREG_DEPTH_MIN} {set depth $PINREG_DEPTH_MIN}
         if {$depth > $PINREG_DEPTH_MAX} {set depth $PINREG_DEPTH_MAX}
 
-        set bbox [_region_bbox_for_segment $x1 $y1 $orient $label $core $PINREG_INSET $depth $ps_lo $ps_hi]
+        set bbox [_region_bbox_for_segment $x1 $y1 $orient $label $core $inset $depth $ps_lo $ps_hi]
         if {$bbox eq ""} {
             puts "seg$idx: region empty after core clamping, skip"
             continue
@@ -287,4 +341,5 @@ proc report_pin_regions {} {
 #   source pin_edge_utils.tcl
 #   source pin_reg_regions.tcl
 #   build_pin_edge_map
-#   build_pin_regions
+#   build_pin_regions -all -region_pin_dis 100 -density 0.3
+#   build_pin_regions -segment {2 3 7} -region_pin_dis 100 -density 0.3
