@@ -197,15 +197,25 @@ proc build_pin_regions {args} {
     set seg_sel {}
     set inset   $PINREG_INSET
     set density $PINREG_DENSITY
-    set n [llength $args]
-    for {set i 0} {$i < $n} {incr i} {
-        set a [lindex $args $i]
-        switch -- $a {
-            -all            { set use_all 1 }
-            -segment        { set seg_sel [lindex $args [incr i]] }
-            -region_pin_dis { set inset   [lindex $args [incr i]] }
-            -density        { set density [lindex $args [incr i]] }
-            default         { error "unknown option '$a'\n[_build_pin_regions_usage]" }
+    if {[llength [info commands parse_proc_arguments]]} {
+        # fc_shell: options declared by define_proc_attributes (Tab-completable)
+        parse_proc_arguments -args $args opt
+        if {[info exists opt(-all)]}            { set use_all $opt(-all) }
+        if {[info exists opt(-segment)]}        { set seg_sel $opt(-segment) }
+        if {[info exists opt(-region_pin_dis)]} { set inset   $opt(-region_pin_dis) }
+        if {[info exists opt(-density)]}        { set density $opt(-density) }
+    } else {
+        # plain tclsh fallback (offline testing)
+        set n [llength $args]
+        for {set i 0} {$i < $n} {incr i} {
+            set a [lindex $args $i]
+            switch -- $a {
+                -all            { set use_all 1 }
+                -segment        { set seg_sel [lindex $args [incr i]] }
+                -region_pin_dis { set inset   [lindex $args [incr i]] }
+                -density        { set density [lindex $args [incr i]] }
+                default         { error "unknown option '$a'\n[_build_pin_regions_usage]" }
+            }
         }
     }
     if {$use_all && [llength $seg_sel] > 0} {
@@ -329,6 +339,20 @@ proc build_pin_regions {args} {
             $idx $label $rname $nregs $depth $length $bbox]
     }
     return $summary
+}
+
+# Synopsys-style option declaration: enables Tab completion of -all/-segment/
+# -region_pin_dis/-density and "help -verbose build_pin_regions" in fc_shell.
+# -all/-segment exclusivity and value ranges are checked inside the proc.
+if {[llength [info commands define_proc_attributes]]} {
+    define_proc_attributes build_pin_regions \
+        -info "Create soft bounds for registers directly connected to pins of die edge segments" \
+        -define_args {
+            {-all            "create regions on all segments that have pins" ""         boolean optional}
+            {-segment        "segment indices to process, e.g. {1 2 3}"     "seg_list" list    optional}
+            {-region_pin_dis "distance from pin edge to region start (um)"  "um"       float   optional}
+            {-density        "target register density in region (0..1]"     "ratio"    float   optional}
+        }
 }
 
 proc report_pin_regions {} {
