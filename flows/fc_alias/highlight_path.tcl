@@ -7,8 +7,11 @@
 #   highlight_path -from A_reg -to B_reg -clockpath          ;# no -gui: print only
 #   highlight_path -clear                                     ;# remove all highlight
 #   highlight_path ... -max_net_fanout 200                    ;# override HP_NET_FANOUT_LIMIT
+#   highlight_path -group {reg2reg in2reg} -max_paths 5 -datapath -gui
+#                  ;# worst 5 paths of each listed path group (-max_paths default 1)
 #
-# colors: data = yellow, launch clock = green, capture clock = blue (see HP_COLOR)
+# colors: data path i uses HP_PATH_COLORS(i mod n) (path 1 = yellow);
+#         launch clock = green, capture clock = blue (see HP_COLOR)
 #
 # How the paths are found:
 #   data path   : points of [get_timing_paths ...] (same options as report_timing);
@@ -23,6 +26,7 @@
 # Check with: man get_timing_paths / list_attributes -class timing_path -application
 
 array set HP_COLOR {data yellow launch green capture blue}
+set HP_PATH_COLORS {yellow orange red purple light_blue light_green}   ;# per-path data colors
 set HP_CLK_PIN_NAMES {CK CLK CP CLKIN CPN CKN GCK I A}   ;# fallback clock-pin names
 set HP_MAX_LEVELS 500
 # nets with more leaf pins than this are not highlighted as a whole (pre-CTS
@@ -164,9 +168,9 @@ proc _hp_highlight {objs color} {
 proc highlight_path {args} {
     global HP_COLOR HP_NET_FANOUT_LIMIT
     set fo_limit $HP_NET_FANOUT_LIMIT
-    set from "" ; set to "" ; set thr ""
+    set from "" ; set to "" ; set thr "" ; set groups ""
     set do_data 0 ; set do_clk 0 ; set gui 0 ; set clear 0
-    set dtype max
+    set dtype max ; set maxp 1
 
     if {[llength [info commands parse_proc_arguments]]} {
         parse_proc_arguments -args $args opt
@@ -175,6 +179,8 @@ proc highlight_path {args} {
                 -from       { set from $v }
                 -to         { set to $v }
                 -through    { set thr $v }
+                -group      { set groups $v }
+                -max_paths  { set maxp $v }
                 -datapath   { set do_data $v }
                 -clockpath  { set do_clk $v }
                 -gui        { set gui $v }
@@ -190,6 +196,8 @@ proc highlight_path {args} {
                 -from       { set from [lindex $args [incr i]] }
                 -to         { set to   [lindex $args [incr i]] }
                 -through    { set thr  [lindex $args [incr i]] }
+                -group      { set groups [lindex $args [incr i]] }
+                -max_paths  { set maxp [lindex $args [incr i]] }
                 -delay_type { set dtype [lindex $args [incr i]] }
                 -max_net_fanout { set fo_limit [lindex $args [incr i]] }
                 -datapath   { set do_data 1 }
@@ -207,82 +215,115 @@ proc highlight_path {args} {
         }
         return
     }
-    if {$from eq "" && $to eq ""} { error "highlight_path: give -from and/or -to" }
+    if {$from eq "" && $to eq "" && $thr eq "" && $groups eq ""} {
+        error "highlight_path: give -from/-to/-through and/or -group"
+    }
     if {!$do_data && !$do_clk} { error "highlight_path: give -datapath and/or -clockpath" }
     if {$dtype ni {max min}} { error "highlight_path: -delay_type must be max or min" }
+    if {![string is integer -strict $maxp] || $maxp < 1} {
+        error "highlight_path: -max_paths must be a positive integer"
+    }
     if {![string is integer -strict $fo_limit] || $fo_limit < 1} {
         error "highlight_path: -max_net_fanout must be a positive integer"
     }
+    if {$groups ne ""} {
+        set bad {}
+        foreach g $groups {
+            if {[llength [info commands get_path_groups]] \
+                && [sizeof_collection [get_path_groups -quiet $g]] == 0} { lappend bad $g }
+        }
+        if {[llength $bad]} { error "highlight_path: unknown path group(s): $bad" }
+    }
     set saved_limit $HP_NET_FANOUT_LIMIT
     set HP_NET_FANOUT_LIMIT $fo_limit
-    set rc [catch {_hp_run $from $to $thr $dtype $do_data $do_clk $gui} result]
+    set rc [catch {_hp_run $from $to $thr $groups $maxp $dtype $do_data $do_clk $gui} result]
     set HP_NET_FANOUT_LIMIT $saved_limit
     if {$rc} { error $result }
     return $result
 }
 
-proc _hp_run {from to thr dtype do_data do_clk gui} {
-    global HP_COLOR
+# data path objects of one timing path -> {pins objs}
+proc _hp_data_objs {tp} {
+    set pins {} ; set cells {} ; set nets {} ; set hlpins {} ; set bignets {}
+    set prev_big 0
+    foreach_in_collection pt [_hp_attr $tp points] {
+        set o [_hp_attr $pt object]
+        if {$o eq ""} continue
+        append_to_collection pins $o
+        if {$prev_big} { append_to_collection hlpins $o ; set prev_big 0 }
+        set cls [_hp_attr $o object_class]
+        set d [string tolower [_hp_attr $o direction]]
+        if {$cls ne "port"} {
+            append_to_collection cells [get_cells -quiet -of_objects $o]
+        }
+        if {$cls eq "port" || $d eq "out"} {
+            set n [get_nets -quiet -of_objects $o]
+            if {[sizeof_collection $n] == 0} continue
+            set fo [_hp_big_net $n]
+            if {$fo} {
+                lappend bignets [get_object_name $n] $fo
+                append_to_collection hlpins $o
+                set prev_big 1
+            } else {
+                append_to_collection nets $n
+            }
+        }
+    }
+    _hp_print "data path" $pins
+    _hp_report_bignets data $bignets
+    set objs $cells ; append_to_collection objs $nets ; append_to_collection objs $hlpins
+    return $objs
+}
 
-    set cmd [list get_timing_paths -max_paths 1 -delay_type $dtype]
+proc _hp_run {from to thr groups maxp dtype do_data do_clk gui} {
+    global HP_COLOR HP_PATH_COLORS
+
+    # -max_paths applies per path group (same as report_timing); -nworst 1
+    # keeps one path per endpoint so N paths = N different endpoints
+    set cmd [list get_timing_paths -max_paths $maxp -nworst 1 -delay_type $dtype]
+    if {$groups ne ""} { lappend cmd -groups $groups }
     if {$from ne ""} { lappend cmd -from $from }
     if {$thr  ne ""} { lappend cmd -through $thr }
     if {$to   ne ""} { lappend cmd -to $to }
-    set tp [eval $cmd]
-    if {[sizeof_collection $tp] == 0} { error "highlight_path: no timing path found ($cmd)" }
-    puts [format "path: %s -> %s  slack=%s (%s)" \
-        [get_object_name [_hp_attr $tp startpoint]] [get_object_name [_hp_attr $tp endpoint]] \
-        [_hp_attr $tp slack] $dtype]
+    set tps [eval $cmd]
+    set np [sizeof_collection $tps]
+    if {$np == 0} { error "highlight_path: no timing path found ($cmd)" }
+    puts "highlight_path: $np path(s)  ($cmd)"
 
     set result {}
-    if {$do_data} {
-        set pins {} ; set cells {} ; set nets {} ; set hlpins {} ; set bignets {}
-        set prev_big 0
-        foreach_in_collection pt [_hp_attr $tp points] {
-            set o [_hp_attr $pt object]
-            if {$o eq ""} continue
-            append_to_collection pins $o
-            if {$prev_big} { append_to_collection hlpins $o ; set prev_big 0 }
-            set cls [_hp_attr $o object_class]
-            set d [string tolower [_hp_attr $o direction]]
-            if {$cls ne "port"} {
-                append_to_collection cells [get_cells -quiet -of_objects $o]
-            }
-            if {$cls eq "port" || $d eq "out"} {
-                set n [get_nets -quiet -of_objects $o]
-                if {[sizeof_collection $n] == 0} continue
-                set fo [_hp_big_net $n]
-                if {$fo} {
-                    lappend bignets [get_object_name $n] $fo
-                    append_to_collection hlpins $o
-                    set prev_big 1
-                } else {
-                    append_to_collection nets $n
-                }
-            }
+    set i 0
+    foreach_in_collection tp $tps {
+        incr i
+        set grp [_hp_attr $tp path_group]
+        if {$grp ne ""} { set grp [get_object_name $grp] }
+        set dcol [lindex $HP_PATH_COLORS [expr {($i - 1) % [llength $HP_PATH_COLORS]}]]
+        if {$np == 1} { set dcol $HP_COLOR(data) }
+        puts [format "\n==== path %d/%d  group=%s  %s -> %s  slack=%s (%s)%s" $i $np $grp \
+            [get_object_name [_hp_attr $tp startpoint]] [get_object_name [_hp_attr $tp endpoint]] \
+            [_hp_attr $tp slack] $dtype [expr {$gui && $do_data ? "  data color=$dcol" : ""}]]
+
+        if {$do_data} {
+            set objs [_hp_data_objs $tp]
+            if {$gui} { _hp_highlight $objs $dcol }
+            lappend result "path$i.data" $objs
         }
-        _hp_print "data path" $pins
-        _hp_report_bignets data $bignets
-        set objs $cells ; append_to_collection objs $nets ; append_to_collection objs $hlpins
-        if {$gui} { _hp_highlight $objs $HP_COLOR(data) }
-        lappend result data $objs
-    }
-    if {$do_clk} {
-        foreach {side pin} [list launch [_hp_attr $tp startpoint] capture [_hp_attr $tp endpoint]] {
-            set ck [_hp_reg_clock_pin $pin]
-            if {$ck eq ""} {
-                puts "---- $side clock path: [get_object_name $pin] is not a register pin, skip"
-                continue
+        if {$do_clk} {
+            foreach {side pin} [list launch [_hp_attr $tp startpoint] capture [_hp_attr $tp endpoint]] {
+                set ck [_hp_reg_clock_pin $pin]
+                if {$ck eq ""} {
+                    puts "---- $side clock path: [get_object_name $pin] is not a register pin, skip"
+                    continue
+                }
+                foreach {pins cells nets hlpins bignets} [_hp_trace_clock $ck] break
+                _hp_print "$side clock path (source -> [get_object_name $ck])" $pins 1
+                if {[llength $bignets]} {
+                    puts "   note: clock tree not built yet (pre-CTS ideal clock?): showing the logical clock path only"
+                    _hp_report_bignets $side $bignets
+                }
+                set objs $cells ; append_to_collection objs $nets ; append_to_collection objs $hlpins
+                if {$gui} { _hp_highlight $objs $HP_COLOR($side) }
+                lappend result "path$i.$side" $objs
             }
-            foreach {pins cells nets hlpins bignets} [_hp_trace_clock $ck] break
-            _hp_print "$side clock path (source -> [get_object_name $ck])" $pins 1
-            if {[llength $bignets]} {
-                puts "   note: clock tree not built yet (pre-CTS ideal clock?): showing the logical clock path only"
-                _hp_report_bignets $side $bignets
-            }
-            set objs $cells ; append_to_collection objs $nets ; append_to_collection objs $hlpins
-            if {$gui} { _hp_highlight $objs $HP_COLOR($side) }
-            lappend result $side $objs
         }
     }
     return $result
@@ -290,11 +331,13 @@ proc _hp_run {from to thr dtype do_data do_clk gui} {
 
 if {[llength [info commands define_proc_attributes]]} {
     define_proc_attributes highlight_path \
-        -info "Highlight data path and/or launch/capture clock path of a timing path" \
+        -info "Highlight data path and/or launch/capture clock path of timing paths" \
         -define_args {
             {-from       "startpoint (pin/cell/port/clock)"   "from"    string  optional}
             {-to         "endpoint (pin/cell/port/clock)"     "to"      string  optional}
             {-through    "through pins"                       "through" string  optional}
+            {-group      "path group(s), e.g. {reg2reg in2reg}" "groups" list   optional}
+            {-max_paths  "number of worst paths per group (default 1)" "count" int optional}
             {-datapath   "highlight/print the data path"      ""        boolean optional}
             {-clockpath  "highlight/print launch + capture clock path" "" boolean optional}
             {-gui        "highlight in the layout GUI"        ""        boolean optional}
