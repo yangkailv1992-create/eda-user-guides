@@ -1,0 +1,241 @@
+# highlight_path.tcl — highlight the data path and/or clock path of a timing path
+#
+#   source highlight_path.tcl
+#   highlight_path -from A_reg -to B_reg -datapath  -gui
+#   highlight_path -from A_reg -to B_reg -clockpath -gui
+#   highlight_path -from A_reg -to B_reg -datapath -clockpath -gui -delay_type min
+#   highlight_path -from A_reg -to B_reg -clockpath          ;# no -gui: print only
+#   highlight_path -clear                                     ;# remove all highlight
+#
+# colors: data = yellow, launch clock = green, capture clock = blue (see HP_COLOR)
+#
+# How the paths are found:
+#   data path   : points of [get_timing_paths ...] (same options as report_timing);
+#                 nets = nets driven by the output pins on the path
+#   clock path  : walk backwards from the launch / capture register clock pin,
+#                 net -> driver pin -> its clock input pin -> ..., until a port or
+#                 a non-ICG sequential cell (generated clock source) is reached.
+#                 Only the actual tree branch is collected (no ICG enable logic).
+#
+# Version-sensitive (not verified on your FC): attributes points/object,
+# is_clock_pin, clocks; get_pins -leaf; gui_change_highlight -collection -color.
+# Check with: man get_timing_paths / list_attributes -class timing_path -application
+
+array set HP_COLOR {data yellow launch green capture blue}
+set HP_CLK_PIN_NAMES {CK CLK CP CLKIN CPN CKN GCK I A}   ;# fallback clock-pin names
+set HP_MAX_LEVELS 500
+
+proc _hp_attr {obj name} {
+    if {[catch {set v [get_attribute -quiet $obj $name]}]} { return "" }
+    return $v
+}
+
+proc _hp_true {v} { return [string is true -strict $v] }
+
+# clock input pin of a cell (register, ICG, clock buffer/inverter/mux)
+proc _hp_clock_in_pin {cell} {
+    global HP_CLK_PIN_NAMES
+    set ins {}
+    foreach_in_collection p [get_pins -quiet -of_objects $cell] {
+        set d [string tolower [_hp_attr $p direction]]
+        if {$d eq "in" || $d eq "inout"} { lappend ins $p }
+    }
+    if {[llength $ins] == 0} { return "" }
+    if {[llength $ins] == 1} { return [lindex $ins 0] }
+    foreach p $ins { if {[_hp_true [_hp_attr $p is_clock_pin]]} { return $p } }
+    foreach p $ins { if {[_hp_attr $p clocks] ne ""} { return $p } }
+    foreach nm $HP_CLK_PIN_NAMES {
+        foreach p $ins {
+            if {[string equal -nocase $nm [_hp_attr $p name]]} { return $p }
+        }
+    }
+    return ""
+}
+
+proc _hp_leaf_pins_of_net {net} {
+    if {[catch {set r [get_pins -quiet -leaf -of_objects $net]}]} {
+        set r [get_pins -quiet -of_objects $net]
+    }
+    return $r
+}
+
+# backward trace from a clock sink pin to the clock source.
+# returns {pins cells nets}
+proc _hp_trace_clock {sinkpin} {
+    global HP_MAX_LEVELS
+    set pins {} ; set cells {} ; set nets {}
+    append_to_collection pins $sinkpin
+    set cur $sinkpin
+    for {set lv 0} {$lv < $HP_MAX_LEVELS} {incr lv} {
+        set net [get_nets -quiet -of_objects $cur]
+        if {[sizeof_collection $net] == 0} break
+        append_to_collection nets $net
+        set drv ""
+        foreach_in_collection p [_hp_leaf_pins_of_net $net] {
+            if {[string tolower [_hp_attr $p direction]] eq "out"} { set drv $p ; break }
+        }
+        if {$drv eq ""} {
+            # driven by a top port: clock source reached
+            foreach_in_collection pt [get_ports -quiet -of_objects $net] {
+                append_to_collection pins $pt
+            }
+            break
+        }
+        append_to_collection pins $drv
+        set c [get_cells -quiet -of_objects $drv]
+        append_to_collection cells $c
+        # generated-clock register (divider etc.) = source of this clock
+        if {[_hp_true [_hp_attr $c is_sequential]] \
+            && ![_hp_true [_hp_attr $c is_integrated_clock_gating_cell]] \
+            && ![_hp_true [_hp_attr $c clock_gating_integrated_cell]]} { break }
+        set cin [_hp_clock_in_pin $c]
+        if {$cin eq ""} break
+        append_to_collection pins $cin
+        set cur $cin
+    }
+    return [list $pins $cells $nets]
+}
+
+# register clock pin for a path start/end pin (or the pin itself if it is a clock pin)
+proc _hp_reg_clock_pin {pin} {
+    if {[_hp_attr $pin object_class] eq "port"} { return "" }
+    if {[_hp_true [_hp_attr $pin is_clock_pin]]} { return $pin }
+    set c [get_cells -quiet -of_objects $pin]
+    if {[sizeof_collection $c] == 0} { return "" }
+    if {![_hp_true [_hp_attr $c is_sequential]]} { return "" }
+    return [_hp_clock_in_pin $c]
+}
+
+proc _hp_print {title pins {reverse 0}} {
+    puts "---- $title ([sizeof_collection $pins] pins/ports)"
+    set lst {}
+    foreach_in_collection p $pins { lappend lst $p }
+    if {$reverse} { set lst [lreverse $lst] }
+    foreach p $lst {
+        set c ""
+        if {[_hp_attr $p object_class] ne "port"} {
+            set cc [get_cells -quiet -of_objects $p]
+            if {[sizeof_collection $cc] > 0} { set c [_hp_attr $cc ref_name] }
+        }
+        puts [format "   %-60s %s" [get_object_name $p] $c]
+    }
+}
+
+proc _hp_highlight {objs color} {
+    if {![llength [info commands gui_change_highlight]]} {
+        puts "Warning: gui_change_highlight not available (start the GUI with gui_start)"
+        return
+    }
+    if {[sizeof_collection $objs] == 0} return
+    gui_change_highlight -collection $objs -color $color
+}
+
+proc highlight_path {args} {
+    global HP_COLOR
+    set from "" ; set to "" ; set thr ""
+    set do_data 0 ; set do_clk 0 ; set gui 0 ; set clear 0
+    set dtype max
+
+    if {[llength [info commands parse_proc_arguments]]} {
+        parse_proc_arguments -args $args opt
+        foreach {k v} [array get opt] {
+            switch -- $k {
+                -from       { set from $v }
+                -to         { set to $v }
+                -through    { set thr $v }
+                -datapath   { set do_data $v }
+                -clockpath  { set do_clk $v }
+                -gui        { set gui $v }
+                -clear      { set clear $v }
+                -delay_type { set dtype $v }
+            }
+        }
+    } else {
+        for {set i 0} {$i < [llength $args]} {incr i} {
+            set a [lindex $args $i]
+            switch -- $a {
+                -from       { set from [lindex $args [incr i]] }
+                -to         { set to   [lindex $args [incr i]] }
+                -through    { set thr  [lindex $args [incr i]] }
+                -delay_type { set dtype [lindex $args [incr i]] }
+                -datapath   { set do_data 1 }
+                -clockpath  { set do_clk 1 }
+                -gui        { set gui 1 }
+                -clear      { set clear 1 }
+                default     { error "highlight_path: unknown option '$a'" }
+            }
+        }
+    }
+
+    if {$clear} {
+        if {[llength [info commands gui_change_highlight]]} {
+            gui_change_highlight -remove -all_colors
+        }
+        return
+    }
+    if {$from eq "" && $to eq ""} { error "highlight_path: give -from and/or -to" }
+    if {!$do_data && !$do_clk} { error "highlight_path: give -datapath and/or -clockpath" }
+    if {$dtype ni {max min}} { error "highlight_path: -delay_type must be max or min" }
+
+    set cmd [list get_timing_paths -max_paths 1 -delay_type $dtype]
+    if {$from ne ""} { lappend cmd -from $from }
+    if {$thr  ne ""} { lappend cmd -through $thr }
+    if {$to   ne ""} { lappend cmd -to $to }
+    set tp [eval $cmd]
+    if {[sizeof_collection $tp] == 0} { error "highlight_path: no timing path found ($cmd)" }
+    puts [format "path: %s -> %s  slack=%s (%s)" \
+        [get_object_name [_hp_attr $tp startpoint]] [get_object_name [_hp_attr $tp endpoint]] \
+        [_hp_attr $tp slack] $dtype]
+
+    set result {}
+    if {$do_data} {
+        set pins {} ; set cells {} ; set nets {}
+        foreach_in_collection pt [_hp_attr $tp points] {
+            set o [_hp_attr $pt object]
+            if {$o eq ""} continue
+            append_to_collection pins $o
+            set cls [_hp_attr $o object_class]
+            set d [string tolower [_hp_attr $o direction]]
+            if {$cls eq "port"} {
+                append_to_collection nets [get_nets -quiet -of_objects $o]
+            } else {
+                append_to_collection cells [get_cells -quiet -of_objects $o]
+                if {$d eq "out"} { append_to_collection nets [get_nets -quiet -of_objects $o] }
+            }
+        }
+        _hp_print "data path" $pins
+        set objs $cells ; append_to_collection objs $nets
+        if {$gui} { _hp_highlight $objs $HP_COLOR(data) }
+        lappend result data $objs
+    }
+    if {$do_clk} {
+        foreach {side pin} [list launch [_hp_attr $tp startpoint] capture [_hp_attr $tp endpoint]] {
+            set ck [_hp_reg_clock_pin $pin]
+            if {$ck eq ""} {
+                puts "---- $side clock path: [get_object_name $pin] is not a register pin, skip"
+                continue
+            }
+            foreach {pins cells nets} [_hp_trace_clock $ck] break
+            _hp_print "$side clock path (source -> [get_object_name $ck])" $pins 1
+            set objs $cells ; append_to_collection objs $nets
+            if {$gui} { _hp_highlight $objs $HP_COLOR($side) }
+            lappend result $side $objs
+        }
+    }
+    return $result
+}
+
+if {[llength [info commands define_proc_attributes]]} {
+    define_proc_attributes highlight_path \
+        -info "Highlight data path and/or launch/capture clock path of a timing path" \
+        -define_args {
+            {-from       "startpoint (pin/cell/port/clock)"   "from"    string  optional}
+            {-to         "endpoint (pin/cell/port/clock)"     "to"      string  optional}
+            {-through    "through pins"                       "through" string  optional}
+            {-datapath   "highlight/print the data path"      ""        boolean optional}
+            {-clockpath  "highlight/print launch + capture clock path" "" boolean optional}
+            {-gui        "highlight in the layout GUI"        ""        boolean optional}
+            {-delay_type "max (setup) or min (hold), default max" "type" one_of_string {optional value_help {values {max min}}}}
+            {-clear      "remove all highlight"               ""        boolean optional}
+        }
+}
