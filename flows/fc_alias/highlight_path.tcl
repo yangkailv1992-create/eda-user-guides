@@ -6,6 +6,7 @@
 #   highlight_path -from A_reg -to B_reg -datapath -clockpath -gui -delay_type min
 #   highlight_path -from A_reg -to B_reg -clockpath          ;# no -gui: print only
 #   highlight_path -clear                                     ;# remove all highlight
+#   highlight_path ... -max_net_fanout 200                    ;# override HP_NET_FANOUT_LIMIT
 #
 # colors: data = yellow, launch clock = green, capture clock = blue (see HP_COLOR)
 #
@@ -24,6 +25,10 @@
 array set HP_COLOR {data yellow launch green capture blue}
 set HP_CLK_PIN_NAMES {CK CLK CP CLKIN CPN CKN GCK I A}   ;# fallback clock-pin names
 set HP_MAX_LEVELS 500
+# nets with more leaf pins than this are not highlighted as a whole (pre-CTS
+# ideal clock net / pre-HFNS net would light up thousands of flylines);
+# only the driver pin and the sink pin on this path are highlighted instead.
+set HP_NET_FANOUT_LIMIT 64
 
 proc _hp_attr {obj name} {
     if {[catch {set v [get_attribute -quiet $obj $name]}]} { return "" }
@@ -59,17 +64,33 @@ proc _hp_leaf_pins_of_net {net} {
     return $r
 }
 
+# net is "big" when its leaf pin count exceeds the fanout limit
+proc _hp_big_net {net} {
+    global HP_NET_FANOUT_LIMIT
+    set n [sizeof_collection [_hp_leaf_pins_of_net $net]]
+    if {$n > $HP_NET_FANOUT_LIMIT} { return $n }
+    return 0
+}
+
 # backward trace from a clock sink pin to the clock source.
-# returns {pins cells nets}
+# returns {pins cells nets hlpins bignets}
+#   hlpins : driver/sink pins highlighted in place of big (ideal) nets
+#   bignets: {net fanout ...} of the skipped big nets
 proc _hp_trace_clock {sinkpin} {
     global HP_MAX_LEVELS
-    set pins {} ; set cells {} ; set nets {}
+    set pins {} ; set cells {} ; set nets {} ; set hlpins {} ; set bignets {}
     append_to_collection pins $sinkpin
     set cur $sinkpin
     for {set lv 0} {$lv < $HP_MAX_LEVELS} {incr lv} {
         set net [get_nets -quiet -of_objects $cur]
         if {[sizeof_collection $net] == 0} break
-        append_to_collection nets $net
+        set fo [_hp_big_net $net]
+        if {$fo} {
+            lappend bignets [get_object_name $net] $fo
+            append_to_collection hlpins $cur
+        } else {
+            append_to_collection nets $net
+        }
         set drv ""
         foreach_in_collection p [_hp_leaf_pins_of_net $net] {
             if {[string tolower [_hp_attr $p direction]] eq "out"} { set drv $p ; break }
@@ -78,9 +99,11 @@ proc _hp_trace_clock {sinkpin} {
             # driven by a top port: clock source reached
             foreach_in_collection pt [get_ports -quiet -of_objects $net] {
                 append_to_collection pins $pt
+                if {$fo} { append_to_collection hlpins $pt }
             }
             break
         }
+        if {$fo} { append_to_collection hlpins $drv }
         append_to_collection pins $drv
         set c [get_cells -quiet -of_objects $drv]
         append_to_collection cells $c
@@ -93,7 +116,15 @@ proc _hp_trace_clock {sinkpin} {
         append_to_collection pins $cin
         set cur $cin
     }
-    return [list $pins $cells $nets]
+    return [list $pins $cells $nets $hlpins $bignets]
+}
+
+proc _hp_report_bignets {side bignets} {
+    global HP_NET_FANOUT_LIMIT
+    foreach {n fo} $bignets {
+        puts [format "   note: %s net %s has %d pins (> %d), not highlighted as a whole; only its driver/sink pins on this path" \
+            $side $n $fo $HP_NET_FANOUT_LIMIT]
+    }
 }
 
 # register clock pin for a path start/end pin (or the pin itself if it is a clock pin)
@@ -131,7 +162,8 @@ proc _hp_highlight {objs color} {
 }
 
 proc highlight_path {args} {
-    global HP_COLOR
+    global HP_COLOR HP_NET_FANOUT_LIMIT
+    set fo_limit $HP_NET_FANOUT_LIMIT
     set from "" ; set to "" ; set thr ""
     set do_data 0 ; set do_clk 0 ; set gui 0 ; set clear 0
     set dtype max
@@ -148,6 +180,7 @@ proc highlight_path {args} {
                 -gui        { set gui $v }
                 -clear      { set clear $v }
                 -delay_type { set dtype $v }
+                -max_net_fanout { set fo_limit $v }
             }
         }
     } else {
@@ -158,6 +191,7 @@ proc highlight_path {args} {
                 -to         { set to   [lindex $args [incr i]] }
                 -through    { set thr  [lindex $args [incr i]] }
                 -delay_type { set dtype [lindex $args [incr i]] }
+                -max_net_fanout { set fo_limit [lindex $args [incr i]] }
                 -datapath   { set do_data 1 }
                 -clockpath  { set do_clk 1 }
                 -gui        { set gui 1 }
@@ -176,6 +210,19 @@ proc highlight_path {args} {
     if {$from eq "" && $to eq ""} { error "highlight_path: give -from and/or -to" }
     if {!$do_data && !$do_clk} { error "highlight_path: give -datapath and/or -clockpath" }
     if {$dtype ni {max min}} { error "highlight_path: -delay_type must be max or min" }
+    if {![string is integer -strict $fo_limit] || $fo_limit < 1} {
+        error "highlight_path: -max_net_fanout must be a positive integer"
+    }
+    set saved_limit $HP_NET_FANOUT_LIMIT
+    set HP_NET_FANOUT_LIMIT $fo_limit
+    set rc [catch {_hp_run $from $to $thr $dtype $do_data $do_clk $gui} result]
+    set HP_NET_FANOUT_LIMIT $saved_limit
+    if {$rc} { error $result }
+    return $result
+}
+
+proc _hp_run {from to thr dtype do_data do_clk gui} {
+    global HP_COLOR
 
     set cmd [list get_timing_paths -max_paths 1 -delay_type $dtype]
     if {$from ne ""} { lappend cmd -from $from }
@@ -189,22 +236,34 @@ proc highlight_path {args} {
 
     set result {}
     if {$do_data} {
-        set pins {} ; set cells {} ; set nets {}
+        set pins {} ; set cells {} ; set nets {} ; set hlpins {} ; set bignets {}
+        set prev_big 0
         foreach_in_collection pt [_hp_attr $tp points] {
             set o [_hp_attr $pt object]
             if {$o eq ""} continue
             append_to_collection pins $o
+            if {$prev_big} { append_to_collection hlpins $o ; set prev_big 0 }
             set cls [_hp_attr $o object_class]
             set d [string tolower [_hp_attr $o direction]]
-            if {$cls eq "port"} {
-                append_to_collection nets [get_nets -quiet -of_objects $o]
-            } else {
+            if {$cls ne "port"} {
                 append_to_collection cells [get_cells -quiet -of_objects $o]
-                if {$d eq "out"} { append_to_collection nets [get_nets -quiet -of_objects $o] }
+            }
+            if {$cls eq "port" || $d eq "out"} {
+                set n [get_nets -quiet -of_objects $o]
+                if {[sizeof_collection $n] == 0} continue
+                set fo [_hp_big_net $n]
+                if {$fo} {
+                    lappend bignets [get_object_name $n] $fo
+                    append_to_collection hlpins $o
+                    set prev_big 1
+                } else {
+                    append_to_collection nets $n
+                }
             }
         }
         _hp_print "data path" $pins
-        set objs $cells ; append_to_collection objs $nets
+        _hp_report_bignets data $bignets
+        set objs $cells ; append_to_collection objs $nets ; append_to_collection objs $hlpins
         if {$gui} { _hp_highlight $objs $HP_COLOR(data) }
         lappend result data $objs
     }
@@ -215,9 +274,13 @@ proc highlight_path {args} {
                 puts "---- $side clock path: [get_object_name $pin] is not a register pin, skip"
                 continue
             }
-            foreach {pins cells nets} [_hp_trace_clock $ck] break
+            foreach {pins cells nets hlpins bignets} [_hp_trace_clock $ck] break
             _hp_print "$side clock path (source -> [get_object_name $ck])" $pins 1
-            set objs $cells ; append_to_collection objs $nets
+            if {[llength $bignets]} {
+                puts "   note: clock tree not built yet (pre-CTS ideal clock?): showing the logical clock path only"
+                _hp_report_bignets $side $bignets
+            }
+            set objs $cells ; append_to_collection objs $nets ; append_to_collection objs $hlpins
             if {$gui} { _hp_highlight $objs $HP_COLOR($side) }
             lappend result $side $objs
         }
@@ -237,5 +300,6 @@ if {[llength [info commands define_proc_attributes]]} {
             {-gui        "highlight in the layout GUI"        ""        boolean optional}
             {-delay_type "max (setup) or min (hold), default max" "type" one_of_string {optional value_help {values {max min}}}}
             {-clear      "remove all highlight"               ""        boolean optional}
+            {-max_net_fanout "nets with more pins are not highlighted as a whole (default HP_NET_FANOUT_LIMIT)" "pins" int optional}
         }
 }
