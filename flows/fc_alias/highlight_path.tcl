@@ -9,6 +9,11 @@
 #   highlight_path ... -max_net_fanout 200                    ;# override HP_NET_FANOUT_LIMIT
 #   highlight_path -group {reg2reg in2reg} -max_paths 5 -datapath -gui
 #                  ;# worst 5 paths of each listed path group (-max_paths default 1)
+#   highlight_path ... -full_nets   ;# also highlight the whole nets (all fanout branches)
+#
+# By default only the cells and pins ON the path are highlighted, and a line is
+# drawn from each driver pin to the next load pin of the path (GUI annotation),
+# so the other fanout branches of the nets are not shown.
 #
 # colors: data path i uses HP_PATH_COLORS(i mod n) (path 1 = yellow);
 #         launch clock = green, capture clock = blue (see HP_COLOR)
@@ -156,6 +161,52 @@ proc _hp_print {title pins {reverse 0}} {
     }
 }
 
+# pin/port center {x y}: pin/port bbox, else the cell bbox
+proc _hp_xy {o} {
+    set bb [_hp_attr $o bbox]
+    if {[llength $bb] != 2} {
+        set c [get_cells -quiet -of_objects $o]
+        if {[sizeof_collection $c]} { set bb [_hp_attr $c bbox] }
+    }
+    if {[llength $bb] != 2} { return "" }
+    lassign $bb ll ur
+    return [list [expr {([lindex $ll 0] + [lindex $ur 0]) / 2.0}] \
+                 [expr {([lindex $ll 1] + [lindex $ur 1]) / 2.0}]]
+}
+
+# driver side of a net: output pin, or input port
+proc _hp_is_driver {o} {
+    set d [string tolower [_hp_attr $o direction]]
+    if {[_hp_attr $o object_class] eq "port"} { return [expr {$d eq "in" || $d eq "inout"}] }
+    return [expr {$d eq "out" || $d eq "inout"}]
+}
+
+# draw driver -> next-load lines along an ordered (source -> sink) Tcl list of pins
+set _hp_anno_warned 0
+proc _hp_draw_lines {pins color} {
+    global _hp_anno_warned
+    if {![llength [info commands gui_add_annotation]]} {
+        if {!$_hp_anno_warned} { puts "Warning: gui_add_annotation not available, path lines not drawn" ; set _hp_anno_warned 1 }
+        return
+    }
+    set w ""
+    catch {set w [gui_get_current_window -types Layout -mru]}
+    set lst $pins
+    for {set k 0} {$k < [llength $lst] - 1} {incr k} {
+        set a [lindex $lst $k] ; set b [lindex $lst [expr {$k + 1}]]
+        if {![_hp_is_driver $a]} continue
+        set p1 [_hp_xy $a] ; set p2 [_hp_xy $b]
+        if {$p1 eq "" || $p2 eq ""} continue
+        set opt [list -type line -color $color -width 2]
+        if {$w ne ""} { set opt [linsert $opt 0 -window $w] }
+        if {[catch {gui_add_annotation {*}$opt -group highlight_path [list $p1 $p2]} err] \
+            && [catch {gui_add_annotation {*}$opt [list $p1 $p2]} err]} {
+            if {!$_hp_anno_warned} { puts "Warning: gui_add_annotation failed ($err), path lines not drawn" ; set _hp_anno_warned 1 }
+            return
+        }
+    }
+}
+
 proc _hp_highlight {objs color} {
     if {![llength [info commands gui_change_highlight]]} {
         puts "Warning: gui_change_highlight not available (start the GUI with gui_start)"
@@ -166,8 +217,9 @@ proc _hp_highlight {objs color} {
 }
 
 proc highlight_path {args} {
-    global HP_COLOR HP_NET_FANOUT_LIMIT
+    global HP_COLOR HP_NET_FANOUT_LIMIT _hp_full_nets
     set fo_limit $HP_NET_FANOUT_LIMIT
+    set full_nets 0
     set from "" ; set to "" ; set thr "" ; set groups ""
     set do_data 0 ; set do_clk 0 ; set gui 0 ; set clear 0
     set dtype max ; set maxp 1
@@ -187,6 +239,7 @@ proc highlight_path {args} {
                 -clear      { set clear $v }
                 -delay_type { set dtype $v }
                 -max_net_fanout { set fo_limit $v }
+                -full_nets  { set full_nets $v }
             }
         }
     } else {
@@ -204,6 +257,7 @@ proc highlight_path {args} {
                 -clockpath  { set do_clk 1 }
                 -gui        { set gui 1 }
                 -clear      { set clear 1 }
+                -full_nets  { set full_nets 1 }
                 default     { error "highlight_path: unknown option '$a'" }
             }
         }
@@ -212,6 +266,9 @@ proc highlight_path {args} {
     if {$clear} {
         if {[llength [info commands gui_change_highlight]]} {
             gui_change_highlight -remove -all_colors
+        }
+        if {[catch {gui_remove_annotations -group highlight_path}]} {
+            catch {gui_remove_all_annotations}
         }
         return
     }
@@ -234,6 +291,7 @@ proc highlight_path {args} {
         }
         if {[llength $bad]} { error "highlight_path: unknown path group(s): $bad" }
     }
+    set _hp_full_nets $full_nets
     set saved_limit $HP_NET_FANOUT_LIMIT
     set HP_NET_FANOUT_LIMIT $fo_limit
     set rc [catch {_hp_run $from $to $thr $groups $maxp $dtype $do_data $do_clk $gui} result]
@@ -243,7 +301,9 @@ proc highlight_path {args} {
 }
 
 # data path objects of one timing path -> {pins objs}
-proc _hp_data_objs {tp} {
+proc _hp_data_objs {tp {pins_var ""}} {
+    global _hp_full_nets
+    if {$pins_var ne ""} { upvar 1 $pins_var pins }
     set pins {} ; set cells {} ; set nets {} ; set hlpins {} ; set bignets {}
     set prev_big 0
     foreach_in_collection pt [_hp_attr $tp points] {
@@ -270,13 +330,18 @@ proc _hp_data_objs {tp} {
         }
     }
     _hp_print "data path" $pins
-    _hp_report_bignets data $bignets
-    set objs $cells ; append_to_collection objs $nets ; append_to_collection objs $hlpins
+    set objs $cells
+    if {$_hp_full_nets} {
+        _hp_report_bignets data $bignets
+        append_to_collection objs $nets ; append_to_collection objs $hlpins
+    } else {
+        append_to_collection objs $pins
+    }
     return $objs
 }
 
 proc _hp_run {from to thr groups maxp dtype do_data do_clk gui} {
-    global HP_COLOR HP_PATH_COLORS
+    global HP_COLOR HP_PATH_COLORS _hp_full_nets
 
     # -max_paths applies per path group (same as report_timing); -nworst 1
     # keeps one path per endpoint so N paths = N different endpoints
@@ -303,8 +368,15 @@ proc _hp_run {from to thr groups maxp dtype do_data do_clk gui} {
             [_hp_attr $tp slack] $dtype [expr {$gui && $do_data ? "  data color=$dcol" : ""}]]
 
         if {$do_data} {
-            set objs [_hp_data_objs $tp]
-            if {$gui} { _hp_highlight $objs $dcol }
+            set objs [_hp_data_objs $tp dpins]
+            if {$gui} {
+                _hp_highlight $objs $dcol
+                if {!$_hp_full_nets} {
+                    set dl {}
+                    foreach_in_collection p $dpins { lappend dl $p }
+                    _hp_draw_lines $dl $dcol
+                }
+            }
             lappend result "path$i.data" $objs
         }
         if {$do_clk} {
@@ -317,11 +389,23 @@ proc _hp_run {from to thr groups maxp dtype do_data do_clk gui} {
                 foreach {pins cells nets hlpins bignets} [_hp_trace_clock $ck] break
                 _hp_print "$side clock path (source -> [get_object_name $ck])" $pins 1
                 if {[llength $bignets]} {
-                    puts "   note: clock tree not built yet (pre-CTS ideal clock?): showing the logical clock path only"
-                    _hp_report_bignets $side $bignets
+                    puts "   note: clock tree not built yet (pre-CTS ideal clock?)"
+                    if {$_hp_full_nets} { _hp_report_bignets $side $bignets }
                 }
-                set objs $cells ; append_to_collection objs $nets ; append_to_collection objs $hlpins
-                if {$gui} { _hp_highlight $objs $HP_COLOR($side) }
+                set objs $cells
+                if {$_hp_full_nets} {
+                    append_to_collection objs $nets ; append_to_collection objs $hlpins
+                } else {
+                    append_to_collection objs $pins
+                }
+                if {$gui} {
+                    _hp_highlight $objs $HP_COLOR($side)
+                    if {!$_hp_full_nets} {
+                        set src2sink {}
+                        foreach_in_collection p $pins { set src2sink [linsert $src2sink 0 $p] }
+                        _hp_draw_lines $src2sink $HP_COLOR($side)
+                    }
+                }
                 lappend result "path$i.$side" $objs
             }
         }
@@ -342,7 +426,8 @@ if {[llength [info commands define_proc_attributes]]} {
             {-clockpath  "highlight/print launch + capture clock path" "" boolean optional}
             {-gui        "highlight in the layout GUI"        ""        boolean optional}
             {-delay_type "max (setup) or min (hold), default max" "type" one_of_string {optional value_help {values {max min}}}}
-            {-clear      "remove all highlight"               ""        boolean optional}
+            {-clear      "remove all highlight (and path lines)" ""     boolean optional}
+            {-full_nets  "also highlight whole nets incl. all fanout branches" "" boolean optional}
             {-max_net_fanout "nets with more pins are not highlighted as a whole (default HP_NET_FANOUT_LIMIT)" "pins" int optional}
         }
 }
