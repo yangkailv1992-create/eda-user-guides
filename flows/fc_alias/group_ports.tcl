@@ -185,11 +185,11 @@ proc gp_ports {group} {
 #   - -start {x y} is snapped onto the nearest die boundary segment; ports are
 #     placed from there along the boundary, clockwise (cw) or counter-clockwise
 #     (ccw), continuing around corners if one edge is not enough.
-#   - vertical edge   -> layers PP_LAYERS_V (default D1 D3 D6)
+#   - vertical edge   -> layers PP_LAYERS_V (default D1 D3 D5)
 #     horizontal edge -> layers PP_LAYERS_H (default D2 D4 D6)
 #     on every layer one port every PP_TRACK_STEP (2) tracks, i.e. one free track
 #     between two ports. Slots of all layers are merged in walking order, so
-#     consecutive ports go D1, D3, D6, D1, ... (same position on different layers
+#     consecutive ports go D1, D3, D5, D1, ... (same position on different layers
 #     is allowed, they are different metals).
 #   - ports are ordered bus by bus (trunk name order), bits by index (-msb_first
 #     to reverse), so every bus stays contiguous. A bus that has to wrap around a
@@ -198,12 +198,13 @@ proc gp_ports {group} {
 #   - PP_CORNER_KEEPOUT um next to each corner is left empty.
 # Output: <prefix>.rpt (port layer x y segment) and <prefix>_cmd.tcl (the
 # commands), the cmd file is sourced unless -dry_run.
-# Track pitch/offset: PP_TRACK(<layer>) {offset pitch} if set, else get_tracks
-# attributes start/space, else layer attribute pitch with offset 0 — the source
-# used is printed; check it before placing.
+# Track pitch/offset: PP_TRACK(<layer>) {offset pitch} if set, else the tracks
+# from get_tracks whose layer matches (attributes start/space), else layer
+# attribute pitch with offset 0 — the source used is printed; check it before
+# placing. (get_tracks has no -layer option in the user's version.)
 # Requires pin_edge_utils.tcl (get_die_segments). Verified: NO.
 # =============================================================================
-set PP_LAYERS_V {D1 D3 D6}
+set PP_LAYERS_V {D1 D3 D5}
 set PP_LAYERS_H {D2 D4 D6}
 set PP_TRACK_STEP 2
 set PP_CORNER_KEEPOUT 2.0
@@ -222,7 +223,21 @@ proc place_ports_reset {} { global _pp_used ; array unset _pp_used ; array set _
 proc _pp_track {layer} {
     global PP_TRACK
     if {[info exists PP_TRACK($layer)]} { return [concat $PP_TRACK($layer) "PP_TRACK override"] }
-    if {![catch {set trs [get_tracks -quiet -layer $layer]}] && [sizeof_collection $trs]} {
+    global _pp_all_tracks
+    if {![info exists _pp_all_tracks]} {
+        set _pp_all_tracks ""
+        catch {set _pp_all_tracks [get_tracks -quiet]}
+    }
+    set trs {}
+    foreach_in_collection t $_pp_all_tracks {
+        set ln [_gp_attr $t layer_name]
+        if {$ln eq ""} {
+            set lo [_gp_attr $t layer]
+            if {$lo ne ""} { catch {set ln [get_object_name $lo]} }
+        }
+        if {$ln eq $layer} { append_to_collection trs $t }
+    }
+    if {[sizeof_collection $trs]} {
         set res ""
         foreach_in_collection t $trs {
             set s  [_gp_attr $t start] ; set sp [_gp_attr $t space]
@@ -239,7 +254,9 @@ proc _pp_track {layer} {
     catch {set lo [get_layers -quiet $layer]}
     if {$lo ne ""} {
         set p [_gp_attr $lo pitch]
-        if {[string is double -strict $p] && $p > 0} { return [list 0.0 $p "layer pitch, offset assumed 0"] }
+        if {[string is double -strict $p] && $p > 0} {
+            return [list 0.0 $p "layer pitch, offset assumed 0 -- check list_attributes -application -class track or set PP_TRACK($layer)"]
+        }
     }
     error "place_ports: no track info for layer $layer (set PP_TRACK($layer) {offset pitch})"
 }
@@ -277,7 +294,8 @@ proc _pp_seg_slots {ori fixed u_from u_to layers} {
 }
 
 proc place_ports {args} {
-    global PP_LAYERS_V PP_LAYERS_H PP_CORNER_KEEPOUT PP_PIN_DEPTH PP_PLACE_CMD PP_COMMIT_CMD _pp_used _pp_trk _gp_members
+    global PP_LAYERS_V PP_LAYERS_H PP_CORNER_KEEPOUT PP_PIN_DEPTH PP_PLACE_CMD PP_COMMIT_CMD _pp_used _pp_trk _gp_members _pp_all_tracks
+    unset -nocomplain _pp_all_tracks
     set pat "" ; set grp "" ; set start "" ; set dir "" ; set dry 0 ; set msb 0 ; set prefix place_ports
     for {set i 0} {$i < [llength $args]} {incr i} {
         set a [lindex $args $i]
@@ -411,4 +429,25 @@ proc place_ports {args} {
         uplevel #0 [list source ${prefix}_cmd.tcl]
     }
     return $n
+}
+
+if {[llength [info commands define_proc_attributes]]} {
+    define_proc_attributes place_ports \
+        -info "Place keyword-matched ports along the die edge from a start point (cw/ccw), every 2nd track, buses contiguous" \
+        -define_args {
+            {-ports     "port name keyword, e.g. ch0_xp01_tx*"        "pattern" string  optional}
+            {-group     "a group_ports group instead, e.g. E npu3"    "group"   string  optional}
+            {-start     "location {x y} of the first port"            "xy"      list    required}
+            {-dir       "walking direction along the edge"            "dir"     one_of_string {required value_help {values {cw ccw}}}}
+            {-file      "output prefix for .rpt/_cmd.tcl (default place_ports)" "prefix" string optional}
+            {-dry_run   "only write the rpt/cmd files, place nothing" ""        boolean optional}
+            {-msb_first "place bus bits from the highest index"       ""        boolean optional}
+        }
+    define_proc_attributes place_ports_reset -info "Forget the slots used by earlier place_ports calls"
+    define_proc_attributes group_ports \
+        -info "Group all ports by name rules (E/W/N/S, npu<N>, soc_*), buses merged to trunks" \
+        -define_args {
+            {-file   "report file (default group_ports.rpt)" "file" string  optional}
+            {-detail "also list every bus bit"                ""     boolean optional}
+        }
 }
