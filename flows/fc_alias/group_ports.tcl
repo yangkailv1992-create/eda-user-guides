@@ -191,8 +191,10 @@ proc gp_ports {group} {
 #     between two ports. Slots of all layers are merged in walking order, so
 #     consecutive ports go D1, D3, D5, D1, ... (same position on different layers
 #     is allowed, they are different metals).
-#   - ports are ordered bus by bus (trunk name order), bits by index (-msb_first
-#     to reverse), so every bus stays contiguous. A bus that has to wrap around a
+#   - ports are placed in the order of the -ports keywords (all ports of the 1st
+#     keyword, then the 2nd, ...; a port matching several keywords goes with the
+#     first). Inside one keyword: bus by bus (trunk name order), bits by index
+#     (-msb_first to reverse), so every bus stays contiguous. A bus that has to wrap around a
 #     corner is reported with a warning.
 #   - slots used by OTHER ports in earlier place_ports calls of this session are
 #     skipped (printed as "Note: skipped N slots"); re-running the same ports
@@ -328,26 +330,38 @@ proc place_ports {args} {
     if {$dir ni {cw ccw}} { error "place_ports: -dir cw|ccw required" }
     if {![llength [info commands get_die_segments]]} { error "place_ports: source pin_edge_utils.tcl first" }
 
-    # ---- ports, ordered bus by bus
-    if {$grp ne ""} { set ports [gp_ports $grp] } else { set ports [get_ports -quiet $pat] }
-    set trunks {}
-    foreach_in_collection p $ports {
-        if {[string tolower [_gp_attr $p port_type]] in {power ground}} continue
-        set nm [get_object_name $p]
-        lassign [_gp_split_bus $nm] t idx
-        if {![info exists bits($t)]} { lappend trunks $t ; set bits($t) {} }
-        lappend bits($t) [list $nm [lindex [split $idx "\]\["] 0]]
-    }
-    if {![llength $trunks]} { error "place_ports: no port matches '$pat$grp'" }
-    set order {}
-    foreach t [lsort -dictionary $trunks] {
-        set l [lsort -dictionary -index 0 $bits($t)]
-        if {[string is integer -strict [lindex $l 0 1]]} {
-            set l [lsort -integer -index 1 $l]
+    # ---- ports: keyword by keyword in the given order, inside a keyword bus by bus
+    if {$grp ne ""} { set kws [list $grp] } else { set kws $pat }
+    set order {} ; set trunks {} ; set nkw 0
+    array unset seen
+    foreach kw $kws {
+        incr nkw
+        if {$grp ne ""} { set ports [gp_ports $grp] } else { set ports [get_ports -quiet $kw] }
+        set kt {} ; array unset bits
+        set cnt 0
+        foreach_in_collection p $ports {
+            if {[string tolower [_gp_attr $p port_type]] in {power ground}} continue
+            set nm [get_object_name $p]
+            if {[info exists seen($nm)]} continue
+            set seen($nm) $nkw
+            incr cnt
+            lassign [_gp_split_bus $nm] t idx
+            if {![info exists bits($t)]} { lappend kt $t ; set bits($t) {} }
+            lappend bits($t) [list $nm [lindex [split $idx "\]\["] 0]]
         }
-        if {$msb} { set l [lreverse $l] }
-        foreach b $l { lappend order [list [lindex $b 0] $t] }
+        if {!$cnt} { puts "  Warning: keyword $nkw '$kw' matches no (new) port" ; continue }
+        puts [format "  keyword %d %-30s %6d ports %4d buses/scalars" $nkw $kw $cnt [llength $kt]]
+        foreach t [lsort -dictionary $kt] {
+            set l [lsort -dictionary -index 0 $bits($t)]
+            if {[string is integer -strict [lindex $l 0 1]]} {
+                set l [lsort -integer -index 1 $l]
+            }
+            if {$msb} { set l [lreverse $l] }
+            foreach b $l { lappend order [list [lindex $b 0] $t] }
+            if {$t ni $trunks} { lappend trunks $t }
+        }
     }
+    if {![llength $order]} { error "place_ports: no port matches '$pat$grp'" }
     set n [llength $order]
     # slots held by these same ports (re-running a command) are free again
     foreach o $order { set _pp_cur([lindex $o 0]) 1 }
