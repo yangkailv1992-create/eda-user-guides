@@ -194,7 +194,9 @@ proc gp_ports {group} {
 #   - ports are ordered bus by bus (trunk name order), bits by index (-msb_first
 #     to reverse), so every bus stays contiguous. A bus that has to wrap around a
 #     corner is reported with a warning.
-#   - slots used by earlier place_ports calls in this session are skipped.
+#   - slots used by OTHER ports in earlier place_ports calls of this session are
+#     skipped (printed as "Note: skipped N slots"); re-running the same ports
+#     reuses their own slots. place_ports_reset forgets everything.
 #   - PP_CORNER_KEEPOUT um next to each corner is left empty.
 # Output: <prefix>.rpt (port layer x y segment) and <prefix>_cmd.tcl (the
 # commands), the cmd file is sourced unless -dry_run.
@@ -218,7 +220,12 @@ set PP_COMMIT_CMD {place_pins -self -ports $_pp_ports}
 # set PP_PLACE_CMD {create_shape -shape_type rect -layer %LAYER% -boundary %BBOX% -port [get_ports {%PORT%}]}
 
 array set _pp_used {}
-proc place_ports_reset {} { global _pp_used ; array unset _pp_used ; array set _pp_used {} }
+array set _pp_port2key {}
+proc place_ports_reset {} {
+    global _pp_used _pp_port2key
+    array unset _pp_used ; array set _pp_used {}
+    array unset _pp_port2key ; array set _pp_port2key {}
+}
 
 proc _pp_track {layer} {
     global PP_TRACK
@@ -271,7 +278,7 @@ proc _pp_width {layer} {
 
 # slots on one segment walked from u_from to u_to: list of {u layer}
 proc _pp_seg_slots {ori fixed u_from u_to layers} {
-    global PP_TRACK_STEP PP_CORNER_KEEPOUT _pp_used _pp_trk
+    global PP_TRACK_STEP PP_CORNER_KEEPOUT _pp_used _pp_trk _pp_cur _pp_skipped
     set sgn [expr {$u_to >= $u_from ? 1 : -1}]
     set lo [expr {min($u_from, $u_to)}] ; set hi [expr {max($u_from, $u_to)}]
     set slots {}
@@ -284,7 +291,11 @@ proc _pp_seg_slots {ori fixed u_from u_to layers} {
         set u [expr {$off + $k * $pitch}]
         while {$u >= $lo - 1e-6 && $u <= $hi + 1e-6} {
             set key "$L,$ori,[format %.4f $fixed],[format %.4f $u]"
-            if {![info exists _pp_used($key)]} { lappend slots [list $u $li $L $key] }
+            if {![info exists _pp_used($key)] || [info exists _pp_cur($_pp_used($key))]} {
+                lappend slots [list $u $li $L $key]
+            } else {
+                incr _pp_skipped
+            }
             set u [expr {$u + $sgn * $step}]
         }
         incr li
@@ -294,8 +305,10 @@ proc _pp_seg_slots {ori fixed u_from u_to layers} {
 }
 
 proc place_ports {args} {
-    global PP_LAYERS_V PP_LAYERS_H PP_CORNER_KEEPOUT PP_PIN_DEPTH PP_PLACE_CMD PP_COMMIT_CMD _pp_used _pp_trk _gp_members _pp_all_tracks
+    global PP_LAYERS_V PP_LAYERS_H PP_CORNER_KEEPOUT PP_PIN_DEPTH PP_PLACE_CMD PP_COMMIT_CMD _pp_used _pp_trk _gp_members _pp_all_tracks _pp_cur _pp_skipped _pp_port2key
     unset -nocomplain _pp_all_tracks
+    array unset _pp_cur
+    set _pp_skipped 0
     set pat "" ; set grp "" ; set start "" ; set dir "" ; set dry 0 ; set msb 0 ; set prefix place_ports
     for {set i 0} {$i < [llength $args]} {incr i} {
         set a [lindex $args $i]
@@ -336,6 +349,8 @@ proc place_ports {args} {
         foreach b $l { lappend order [list [lindex $b 0] $t] }
     }
     set n [llength $order]
+    # slots held by these same ports (re-running a command) are free again
+    foreach o $order { set _pp_cur([lindex $o 0]) 1 }
 
     # ---- boundary walk
     set segs {}
@@ -407,7 +422,12 @@ proc place_ports {args} {
         lappend cmds [string map [list %PORT% $pn %LAYER% $L %X% $xs %Y% $ys %BBOX% [list $bb]] $PP_PLACE_CMD]
         lappend names $pn
         lappend tsegs($t) $sid
-        if {!$dry} { set _pp_used($key) $pn }
+        if {!$dry} {
+            if {[info exists _pp_port2key($pn)] && [info exists _pp_used($_pp_port2key($pn))] \
+                    && $_pp_used($_pp_port2key($pn)) eq $pn} { unset _pp_used($_pp_port2key($pn)) }
+            set _pp_used($key) $pn
+            set _pp_port2key($pn) $key
+        }
     }
     foreach t [lsort -dictionary $trunks] {
         set u [lsort -unique $tsegs($t)]
@@ -421,6 +441,9 @@ proc place_ports {args} {
     lassign [lindex $slots 0] - - L0 - s0
     lassign [lindex $slots [expr {$n - 1}]] - - L1 - s1
     puts [format "place_ports: %d ports (%d buses/scalars) -> %s.rpt, %s_cmd.tcl" $n [llength $trunks] $prefix $prefix]
+    if {$_pp_skipped} {
+        puts "  Note: skipped $_pp_skipped slots already used by other ports in earlier place_ports calls (place_ports_reset to clear)"
+    }
     foreach r [lrange $rpt 2 3] { puts "  first: $r" }
     puts "  last : [lindex $rpt end]"
     if {$dry} {
